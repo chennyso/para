@@ -13,7 +13,7 @@ import random
 import subprocess
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field, ValidationError, create_model
+from pydantic import Field, StrictInt, ValidationError, create_model
 import tiktoken
 from openai.lib._pydantic import to_strict_json_schema
 
@@ -60,7 +60,7 @@ from adapters.megatron_adapter import MegatronAdapter
 from agents.context_budget import pack_context
 from megatron.core.frontier.agents.direct_provider import DirectAPIProvider
 from graph.process_groups import process_groups
-from graph.native_recomputation import selective_modules
+from graph.native_recomputation import RECOMPUTE_FIELDS, recomputation_controls, selective_modules
 from graph.execution_impact import execution_impact
 from predictor.profile_database import (signature, plan_signature, same_training_plan, effective_execution_config, resolved_cuda_connections,
     backend_reuse_evidence, normalized_execution, observed_ddp_overlap)
@@ -175,6 +175,9 @@ class RewriteValues(Contract):
     group: int | None = None
     decoder_chunks: list[int] | None = None
     recompute: Literal['none', 'full', 'selective-mlp', 'selective'] | None = None
+    recompute_method: Literal['block', 'uniform'] | None = None
+    recompute_num_layers: StrictInt | None = Field(default=None, ge=0)
+    recompute_num_layers_per_chunk: list[StrictInt] | None = None
     bucket_elements: int | None = Field(default=None, gt=0)
     overlap_p2p: bool | None = None
     overlap_grad_reduce: bool | None = None
@@ -208,6 +211,7 @@ class RewriteValues(Contract):
 
 StrategyVariable = Literal['tp', 'pp', 'cp', 'ep', 'etp', 'expert_dp', 'dp', 'vpp',
     'micro_batch', 'group', 'decoder_chunks', 'recompute', 'bucket_elements', 'overlap_p2p', 'batch_p2p_comm',
+    'recompute_method', 'recompute_num_layers', 'recompute_num_layers_per_chunk',
     'overlap_grad_reduce', 'overlap_param_gather',
     'rank_mapping', 'pipeline_schedule', 'optimizer_sharding', 'precision_aware_optimizer',
     'optimizer_offload_fraction', 'optimizer_transfer_overlap', 'optimizer_pin_cpu_params', 'memory_policy',
@@ -252,6 +256,9 @@ class AllowedRanges(Contract):
     micro_batch: list[int] | None = None
     group: list[int] | None = None
     recompute: list[Literal['none', 'full', 'selective-mlp', 'selective']] | None = None
+    recompute_method: list[Literal['block', 'uniform']] | None = None
+    recompute_num_layers: list[StrictInt] | None = None
+    recompute_num_layers_per_chunk: list[list[StrictInt]] | None = None
     optimizer_sharding: list[Literal['distributed', 'replicated', 'fsdp']] | None = None
     pipeline_schedule: list[Literal['1f1b', 'interleaved_1f1b']] | None = None
     overlap_p2p: list[bool] | None = None
@@ -1352,7 +1359,7 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
         request = plan['backend_config']
         schedule = native_schedule_settings(request)
         workload_fields = ('model', 'sequence', 'global_batch', 'micro_batch', 'precision',
-            'precision_aware_optimizer', 'recompute',
+            'precision_aware_optimizer', 'recompute', *RECOMPUTE_FIELDS,
             'pipeline_schedule', 'optimizer_sharding', 'execution_backend',
             'group', 'overlap_p2p', 'batch_p2p_comm', 'overlap_p2p_comm_warmup_flush', 'bucket_elements',
             *DDP_OVERLAP_FIELDS)
@@ -1366,7 +1373,8 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
             checkpoint_policy=plan.get('checkpoint_policy', {}),
             workload={key: (schedule[key] if key in
                 ('group', 'overlap_p2p', 'batch_p2p_comm', 'overlap_p2p_comm_warmup_flush')
-                else ddp_settings.get(key, request.get(key))) for key in workload_fields},
+                else ddp_settings.get(key, request.get(key))) for key in workload_fields}
+                | recomputation_controls(request),
             process_group_sizes={key: sorted({len(group) for group in groups})
                 for key, groups in plan['process_groups']['logical'].items()})
 
@@ -2718,7 +2726,7 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
 
     def investigation_candidate_table(self, candidates):
         columns = ['trial_id', 'global_family_id', 'tp', 'pp', 'cp', 'ep', 'etp', 'dp', 'vpp', 'micro_batch',
-            'group', 'decoder_chunks', 'recompute', 'precision_aware_optimizer', 'execution_backend',
+            'group', 'decoder_chunks', 'recompute', 'recomputation_controls', 'precision_aware_optimizer', 'execution_backend',
             'dense_sharding_strategy', 'expert_sharding_strategy', 'dp_inner_size', 'dp_outer_size',
             'schedule', 'overlap_p2p',
             'prediction_status', 'step_time_ms', 'prediction_interval_ms',
@@ -2742,7 +2750,8 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
             delta = trial['graph_delta'] or {}
             rows.append([trial['trial_id'], self.global_family_id(request), request['tp'], request['pp'], request['cp'], request['ep'],
                 request.get('etp'), request['dp'], request['vpp'], request['micro_batch'], request['group'],
-                request['decoder_chunks'], request['recompute'], request.get('precision_aware_optimizer', False),
+                request['decoder_chunks'], request['recompute'], recomputation_controls(request),
+                request.get('precision_aware_optimizer', False),
                 request.get('execution_backend', 'megatron_ddp'),
                 request.get('dense_sharding_strategy', 'no_shard'),
                 request.get('expert_sharding_strategy', 'no_shard'),
@@ -3447,7 +3456,7 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
             'forward_compute': {'tp', 'cp', 'pp', 'vpp', 'decoder_chunks', 'micro_batch',
                 'recompute', 'rank_mapping'},
             'backward_compute': {'tp', 'cp', 'pp', 'vpp', 'decoder_chunks', 'micro_batch',
-                'recompute', 'rank_mapping'},
+                'recompute', 'rank_mapping', *RECOMPUTE_FIELDS},
             'pp_p2p_send': {'pp', 'vpp', 'decoder_chunks', 'micro_batch', 'group',
                 'overlap_p2p', 'rank_mapping', 'pipeline_schedule'},
             'pp_p2p_recv': {'pp', 'vpp', 'decoder_chunks', 'micro_batch', 'group',
@@ -3467,10 +3476,11 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
         communication = {'tp', 'cp', 'ep', 'etp', 'dp', 'expert_dp', 'bucket_elements',
             'rank_mapping', 'overlap_p2p'}
         readiness = {'pp', 'vpp', 'decoder_chunks', 'micro_batch', 'group',
-            'pipeline_schedule', 'overlap_p2p', 'recompute'}
+            'pipeline_schedule', 'overlap_p2p', 'recompute', *RECOMPUTE_FIELDS}
         return dict(changes_primary_cost=sorted(
             ({'compute_shape'} if name in compute_shape else set()) |
             ({'compute_placement'} if name in compute_placement else set()) |
+            ({'activation_lifetime_and_recomputation_cost'} if name in RECOMPUTE_FIELDS else set()) |
             ({'communication_volume_or_path'} if name in communication else set())),
             changes_dependency_or_resource=sorted(
                 ({'task_readiness_or_schedule'} if name in readiness else set()) |
@@ -4141,7 +4151,8 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
         sharding = state_sharding_config(request, config)
         stored = self.store.connection.execute('SELECT document FROM trials WHERE id=?',
             (request['run_id'],)).fetchone()
-        revision = json.loads(stored[0])['plan'].get('identity_revision', 'v2') if stored else 'v5'
+        revision = (json.loads(stored[0])['plan'].get('identity_revision', 'v2') if stored
+                    else 'v6' if recomputation_controls(request) else 'v5')
         return TrainingPlan(identity_revision=revision, plan_id=request['run_id'], parent_plan_id=parent,
             model_fingerprint=self.model_graph['model_fingerprint'],
             hardware_fingerprint=fingerprint(self.hardware_identity),
@@ -4763,6 +4774,7 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
                         ('megatron_ddp', 'megatron_fsdp'))):
                 value_names = ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'expert_dp', 'vpp',
                     'micro_batch', 'group', 'decoder_chunks', 'recompute', 'rank_mapping', 'memory_policy',
+                    *RECOMPUTE_FIELDS,
                     'pipeline_schedule', 'overlap_p2p', 'bucket_elements', 'optimizer_sharding',
                     'precision_aware_optimizer', 'optimizer_offload_fraction', 'optimizer_transfer_overlap',
                     'dp_inner_size', 'dp_outer_size', 'expert_dp_inner_size', 'expert_dp_outer_size')

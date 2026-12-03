@@ -12,6 +12,7 @@ from agents.program_agent import ProgramAgent
 from agents.strategy_transformations import StrategyTransformationCompiler
 from graph.capability_registry import tensor_parallel_limit, validate_attention_capability
 from graph.process_groups import process_groups
+from graph.native_recomputation import inherit_recomputation, recomputation_controls, resolve_recomputation
 from predictor.physical_paths import communication_resources
 from predictor.profile_database import plan_signature
 from scheduling.native_microbatches import native_schedule_settings
@@ -35,6 +36,10 @@ class CompleteAndRewrite:
             evidence_id=evidence_id, tasks=graph['tasks'])
 
     def candidate(self, request, parent_id=None):
+        if recomputation_controls(request):
+            if not self.supports_chunk_recomputation(request):
+                raise ValueError('当前模型或精度不支持逐 Chunk Full 重计算')
+            resolve_recomputation(request)
         resolve_ddp_overlap(request)
         native_schedule_settings(request)
         attention = request.get('attention_backend_capabilities', self.registry.attention_capabilities)
@@ -52,6 +57,14 @@ class CompleteAndRewrite:
         if not valid:
             raise ValueError(errors)
         return Candidate(request['run_id'], parent_id, config, regions, [])
+
+    def supports_chunk_recomputation(self, request):
+        model_config = self.registry.model_config
+        return (self.model.module_kinds is None
+            and not any(model_config.get(name) for name in (
+                'mtp_num_layers', 'num_mtp_layers', 'num_nextn_predict_layers'))
+            and not any(request.get(name) for name in (
+                'mtp_num_layers', 'fp8', 'fp4', 'overlap_moe_expert_parallel_comm')))
 
     def preview_transformation(self, current_plan, intent):
         request = current_plan.backend_config if hasattr(current_plan, 'backend_config') else current_plan
@@ -340,6 +353,7 @@ class CompleteAndRewrite:
             if request['global_batch'] % (request['dp'] * request['micro_batch']):
                 conflicts.append('GBS必须被DP乘MBS整除')
                 continue
+            request = inherit_recomputation(request, parent_request, set(intent.values) | set(intent.preserve))
             config = configuration(request)
             expected_schedule = 'interleaved_1f1b' if config.vpp > 1 else '1f1b'
             if ('pipeline_schedule' in intent.values or 'pipeline_schedule' in intent.preserve) and request.get(
@@ -404,6 +418,13 @@ class CompleteAndRewrite:
                     conflicts.append('Region分区需要使用正整数完整覆盖全部模型层并匹配PP乘VPP数量')
                     continue
                 variant = dict(request, decoder_chunks=list(counts))
+                variant = inherit_recomputation(variant, parent_request,
+                    set(intent.values) | set(intent.preserve))
+                try:
+                    resolve_recomputation(variant)
+                except ValueError as error:
+                    conflicts.append(str(error))
+                    continue
                 if (not allow_unchanged
                         and all(variant.get(key) == parent_request.get(key) for key in allowed_fields)):
                     continue

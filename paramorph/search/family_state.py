@@ -42,6 +42,16 @@ class FamilyLedger:
             cost_revision=None, solve_records=[], pending_cost_keys=[],
             prediction_scope='cost_model', search_complete=False)
 
+    def search_progress(self, request, domain, cost_revision):
+        progress = self.get(request).get('search_domains', {}).get(domain)
+        if progress is None:
+            return {}
+        if progress['cost_revision'] != cost_revision:
+            return dict(layout_offset=progress['layout_offset'],
+                pending_partitions=progress['pending_partitions'],
+                pending_predictions=progress['pending_predictions'] + progress.get('evaluated_portfolio', []))
+        return progress
+
     def save(self, document):
         document = dict(document, updated_at=datetime.now(timezone.utc).isoformat())
         self.connection.execute('INSERT INTO parallel_families VALUES (?, ?) '
@@ -62,11 +72,19 @@ class FamilyLedger:
         record['scope'] = result.get('scope', 'conditional_search_domain')
         record['fixed_values'] = result.get('fixed_values', {})
         record['allowed_ranges'] = result.get('allowed_ranges', {})
+        if 'search_progress' in result:
+            domain = result['search_domain_signature']
+            document.setdefault('search_domains', {})[domain] = dict(result['search_progress'],
+                cost_revision=cost_revision, termination_reason=result['termination'],
+                scope=record['scope'])
+            record['search_domain_signature'] = domain
         record['record_id'] = fingerprint(record)
         if record['record_id'] not in {row['record_id'] for row in document['solve_records']}:
             document['solve_records'].append(record)
         pending = {row['cost_key'] for row in result.get('missing_cost_requests', [])
             if 'cost_key' in row}
+        pending.update(key for keys in result.get('search_progress', {}).get('pending_profiles', {}).values()
+                       for key in keys)
         if record['scope'] == 'all_family_completions':
             document['pending_cost_keys'] = sorted(pending)
             document['search_complete'] = result['search_complete']

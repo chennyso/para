@@ -154,6 +154,9 @@ class MegatronAdapter:
 
     def execute(self, request, prediction=None, profile=False, numerical=False, bounded_adam_source=None,
                 launch_confirmed=None):
+        from graph.native_recomputation import recomputation_controls, resolve_recomputation
+        if recomputation_controls(request):
+            resolve_recomputation(request)
         maximum_tp = tensor_parallel_limit(request)
         if type(request['tp']) is not int or not 1 <= request['tp'] <= maximum_tp:
             raise ValueError(f'实际训练的Tensor并行度必须满足1≤TP≤{maximum_tp}')

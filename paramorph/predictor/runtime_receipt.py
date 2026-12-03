@@ -2,6 +2,7 @@ from contracts import fingerprint
 from ddp_overlap import DDP_OVERLAP_FIELDS
 from experiments.training_protocol import optimizer_schedule, training_data_contract
 from predictor.profile_database import effective_execution_config
+from graph.native_recomputation import recomputation_controls, recomputation_identity
 from scheduling.native_microbatches import verify_native_schedule
 
 
@@ -29,6 +30,18 @@ def effective_runtime_receipt(request, source_hashes, manifests):
             ddp_mismatches.append(dict(field=name, requested=expected[name], actual_by_rank=values))
     if ddp_mismatches:
         raise RuntimeReceiptError('原生 DDP 重叠开关与请求不同', mismatch=ddp_mismatches)
+    if recomputation_controls(request):
+        identity = recomputation_identity(request)
+        mapping = request.get('rank_mapping', list(range(world)))
+        lanes = world // request['pp']
+        for index, row in enumerate(manifests):
+            rank = row.get('rank', index)
+            if row.get('physical_rank') != mapping[rank]:
+                raise RuntimeReceiptError(f'Rank {rank} 的物理 GPU 映射与请求不同')
+            stage = rank // lanes
+            chunks = [chunk for chunk in identity['chunks'] if chunk['pp_rank'] == stage]
+            if fingerprint(row.get('chunk_recomputation')) != fingerprint(dict(identity, chunks=chunks)):
+                raise RuntimeReceiptError(f'Rank {rank} 的原生 Chunk 重计算配置与请求不同')
     fields = ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'vpp', 'expert_dp', 'params_dtype',
         'sequence', 'micro_batch', 'global_batch', 'optimizer_sharding', 'optimizer_pin_cpu_params',
         'optimizer_cpu_copy_mode',
@@ -55,8 +68,6 @@ def effective_runtime_receipt(request, source_hashes, manifests):
     for name, value in observed.get('optimizer_state_dtypes', {}).items():
         if name in ('main_grads', 'main_params', 'exp_avg', 'exp_avg_sq'):
             updates[name + '_dtype'] = value.removeprefix('torch.')
-    if observed.get('recompute_granularity') == 'full':
-        updates['recompute_num_layers'] = observed.get('recompute_num_layers')
     if request.get('record_native_schedule') or schedule:
         try:
             verify_native_schedule(request, manifests)
@@ -86,9 +97,6 @@ def effective_runtime_receipt(request, source_hashes, manifests):
     granularity = {'none': None, 'full': 'full', 'selective': 'selective', 'selective-mlp': 'selective'}[request['recompute']]
     if 'recompute_granularity' not in observed or observed['recompute_granularity'] != granularity:
         raise RuntimeReceiptError('原生重计算粒度与请求不同')
-    if granularity == 'full' and expected['recompute_num_layers'] is not None and (
-            updates.get('recompute_num_layers') != expected['recompute_num_layers']):
-        raise RuntimeReceiptError('原生重计算层数与请求不同')
     if granularity == 'selective':
         modules = (request.get('memory_policy') or {}).get('recompute_modules',
             ['mlp'] if request['recompute'] == 'selective-mlp' else [])

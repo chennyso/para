@@ -1,7 +1,8 @@
 from dataclasses import asdict
 
 from cost.runtime_calibration import configuration
-from predictor.profile_database import normalized_execution
+from predictor.profile_database import effective_execution_config
+from graph.native_recomputation import RECOMPUTE_FIELDS
 from scheduling.native_microbatches import native_schedule_settings, native_schedule_table, valid_microbatch_group
 
 
@@ -13,10 +14,12 @@ def measured_schedule_parent(trial):
 
 
 def effective_schedule_execution(request):
-    result = normalized_execution(request)
+    result = effective_execution_config(request)
     policy = asdict(configuration(request).memory_policy)
     for field in ('activation_offload_modules', 'recompute_modules'):
         policy[field] = tuple(policy[field])
+    for field in RECOMPUTE_FIELDS:
+        policy.pop(field)
     result['memory_policy'] = policy
     for field in ('backend_fingerprint', 'hardware_fingerprint'):
         result.pop(field, None)
@@ -24,7 +27,6 @@ def effective_schedule_execution(request):
     for field in ('group', 'overlap_p2p', 'batch_p2p_comm', 'overlap_p2p_comm_warmup_flush'):
         result[field] = schedule[field]
     result['decoder_chunks'] = request['decoder_chunks']
-    result['recompute_num_layers'] = request.get('recompute_num_layers') if request['recompute'] == 'full' else None
     return result
 
 

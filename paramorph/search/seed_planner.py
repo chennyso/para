@@ -10,7 +10,7 @@ from validation.parallel_validator import validate_candidate
 from search.communication_placement import AXES, axis_placement, shared_block_rank_mappings
 from scheduling.native_microbatches import valid_microbatch_group
 from predictor.state_sharding import state_sharding_errors
-from graph.native_recomputation import selective_modules
+from graph.native_recomputation import inherit_recomputation, recomputation_controls, selective_modules
 
 
 class SeedPlanner:
@@ -226,6 +226,10 @@ class SeedPlanner:
                                         overlap_p2p=False, recompute='full',
                                         decoder_chunks=self.balanced_partition(model.num_layers, pp),
                                         rank_mapping=list(mapping), **state)
+                                    candidate = inherit_recomputation(candidate, request, ())
+                                    if candidate.get('memory_policy') is not None:
+                                        candidate['memory_policy'] = dict(candidate['memory_policy'],
+                                            recompute_granularity='full', recompute_modules=[])
                                     candidate_config = configuration(candidate)
                                     valid, errors = validate_candidate(
                                         candidate_config, model, self.rewriter.topology)
@@ -371,11 +375,13 @@ class SeedPlanner:
         plans.append(recompute_plan)
         output = []
         for plan in plans[:limit]:
+            plan = inherit_recomputation(plan, base, ())
             values = {name: plan[name] for name in self.family_fields()}
             values.update(vpp=plan['vpp'], micro_batch=plan['micro_batch'], group=plan['group'],
                 decoder_chunks=plan['decoder_chunks'], recompute=plan['recompute'],
                 overlap_p2p=plan['overlap_p2p'], pipeline_schedule=plan['pipeline_schedule'],
                 optimizer_sharding=plan['optimizer_sharding'])
+            values.update(recomputation_controls(plan))
             intent = RewriteIntent(operation='JointTransform', values=values,
                 adjustable=[], preserve=[], hypothesis=(
                     '从完整合法全局并行家族生成代表性执行计划，并使用该家族自己的执行图评价VPP、Region、通信与显存'),

@@ -222,6 +222,7 @@ def runtime_source_paths():
         'training_protocol.py': ROOT / 'experiments/training_protocol.py',
         'host_memory_admission.py': ROOT / 'experiments/host_memory_admission.py',
         'ddp_overlap.py': ROOT / 'paramorph/ddp_overlap.py',
+        'native_recomputation.py': ROOT / 'paramorph/graph/native_recomputation.py',
         'checkpoint_io_guard.py': ROOT / 'checkpoint_io_guard.py',
         'frontier_hybrid_provider.py': ROOT / 'frontier_hybrid_provider.py',
         'frontier_falcon_cut.py': ROOT / 'frontier_falcon_cut.py',

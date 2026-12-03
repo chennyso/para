@@ -9,7 +9,8 @@ from pydantic import Field, StrictBool, StrictInt, create_model, model_validator
 from contracts import Contract, ModuleRelation, RewriteIntent, fingerprint
 from core_data_models import MemoryPolicy
 from cost.runtime_calibration import configuration
-from graph.native_recomputation import selective_modules
+from graph.native_recomputation import (RECOMPUTE_FIELDS, inherit_recomputation, recomputation_controls,
+                                        resolve_recomputation, selective_modules)
 from graph.bottleneck_analysis import BottleneckGraph
 from graph.strategy_impact import GraphStrategyImpact
 from predictor.profile_database import effective_execution_config, normalized_execution, plan_signature, signature
@@ -74,6 +75,9 @@ class RuntimeInvestigationRanges(Contract):
     group: list[StrictInt] | None = Field(default=None,
         description='显式调查的原生微批分组；每项取值与PP、DP及MBS联合检查，允许合法的末尾不足整组')
     recompute: list[Literal['none', 'full', 'selective-mlp', 'selective']] | None = None
+    recompute_method: list[Literal['block', 'uniform']] | None = None
+    recompute_num_layers: list[StrictInt] | None = None
+    recompute_num_layers_per_chunk: list[list[StrictInt]] | None = None
     memory_policy: list[MemoryPolicy] | None = Field(default=None,
         description='选择性重计算使用recompute_granularity=selective及明确的非空recompute_modules集合；每项完整策略分别验证')
     optimizer_sharding: list[Literal['distributed', 'replicated']] | None = None
@@ -89,7 +93,7 @@ class RuntimeInvestigationRanges(Contract):
         if self.rank_mapping is not None and self.rank_mapping_ids is not None:
             raise ValueError('每项调查只能指定映射编号或旧格式的显式 Rank 映射')
         for name in ('execution_backend', 'micro_batch', 'group', 'recompute', 'memory_policy', 'optimizer_sharding', 'rank_mapping', 'rank_mapping_ids',
-                     'overlap_grad_reduce', 'overlap_param_gather'):
+                     'overlap_grad_reduce', 'overlap_param_gather', *RECOMPUTE_FIELDS):
             values = getattr(self, name)
             serialized = self.model_dump(mode='json')[name]
             if values is not None and (not values or len({fingerprint(value) for value in serialized}) != len(values)):
@@ -336,9 +340,8 @@ class InvestigationControl(PortfolioControl):
             changed = deepcopy(parent)
             request = changed['plan']['backend_config']
             request.update(dict(zip(fields, values)))
-            if action.compensate_axis is not None and request['recompute'] != parent_request['recompute']:
-                request.pop('recompute_method', None)
-                request.pop('recompute_num_layers', None)
+            request = inherit_recomputation(request, parent_request, fields)
+            changed['plan']['backend_config'] = request
             if request.get('execution_backend', 'megatron_ddp') not in request.get('allowed_execution_backends', ['megatron_ddp']):
                 raise ValueError('执行后端超出当前配置允许的原生后端域')
             allowed_batch = self.domains.get('micro_batch', self.domains.get('micro_batch_size', []))
@@ -469,6 +472,28 @@ class InvestigationControl(PortfolioControl):
                 quotient, remainder = divmod(self.model.num_layers, slots)
                 candidate['decoder_chunks'] = [quotient + (index < remainder) for index in range(slots)]
                 candidate['pipeline_schedule'] = '1f1b' if candidate['vpp'] == 1 else 'interleaved_1f1b'
+            explicit = {name for name in RECOMPUTE_FIELDS if getattr(action.runtime_ranges, name) is not None}
+            if candidate['decoder_chunks'] != request['decoder_chunks'] or candidate['pp'] != request['pp']:
+                if not explicit:
+                    candidate = inherit_recomputation(candidate, request, ())
+            if explicit:
+                controls = recomputation_controls(candidate)
+                if controls.get('recompute_method') == 'block':
+                    minima = controls.get('recompute_num_layers_per_chunk')
+                    if minima is None and 'recompute_num_layers' in controls:
+                        minima = [controls['recompute_num_layers']] * slots
+                    if (minima is not None and len(minima) == slots
+                            and any(needed > count for needed, count in zip(minima, candidate['decoder_chunks']))):
+                        counts = [max(1, count) for count in minima]
+                        if sum(counts) <= self.model.num_layers:
+                            for _ in range(self.model.num_layers - sum(counts)):
+                                counts[counts.index(min(counts))] += 1
+                            candidate['decoder_chunks'] = counts
+                try:
+                    resolve_recomputation(candidate)
+                except ValueError as error:
+                    rejected.append(dict(code='NATIVE_CHUNK_RECOMPUTATION_CONSTRAINT', reason=str(error)))
+                    continue
             if candidate['vpp'] == 1:
                 if action.compensate_axis is not None and overlaps is not None and False not in overlaps:
                     continue
@@ -754,7 +779,8 @@ class InvestigationControl(PortfolioControl):
                 completed_evaluations.append(dict(plan_signature=plan_signature(candidate),
                     decoder_chunks=candidate['decoder_chunks'],
                     values={name: candidate[name] for name in ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'expert_dp', 'vpp', 'group', 'overlap_p2p',
-                        'micro_batch', 'recompute', 'optimizer_sharding', 'rank_mapping')},
+                        'micro_batch', 'recompute', 'optimizer_sharding', 'rank_mapping')}
+                        | recomputation_controls(candidate),
                     status=result['prediction_status'], step_time_ms=result['performance'].get('step_time_ms'),
                     module_profile_request_id=profile_request_id,
                     completed_search_seconds=completed_seconds,
@@ -823,6 +849,44 @@ class InvestigationControl(PortfolioControl):
             if grant['expansions'] - expanded < shape['pp'] * shape['vpp']:
                 scope_records.append(dict(status='UNKNOWN', reason='expansion_budget',
                     explicit_layout_evaluations=len(seeded_reports)))
+                continue
+            controls = recomputation_controls(shape)
+            if (any(getattr(action.runtime_ranges, name) is not None for name in RECOMPUTE_FIELDS)
+                    and shape['recompute'] == 'full'):
+                current_origin = 'joint_partition_recomputation'
+                domain = fingerprint(dict(layout=plan_signature(shape), controls=controls,
+                    relations=[relation.model_dump(mode='json') for relation in relations],
+                    solver='joint_chunk_recomputation_v1'))
+                progress = self.family_ledger.search_progress(shape, domain, self.cost_revision)
+                joint_budget = min(grant['expansions'] - expanded, max(shape['pp'] * shape['vpp'] + 1,
+                    shape_prediction_limit * shape['pp'] * shape['vpp'] + 1))
+                prior = progress.get('pending_partitions', {}).get(domain)
+                states, statistics, frontier = solver._joint_recomputation(
+                    shape, relations, controls, {}, joint_budget, prior, deadline=deadline)
+                expanded += statistics['expansions']
+                pending = list(progress.get('pending_predictions', []))
+                seen = set(progress.get('generated_plan_signatures', []))
+                pending.extend(dict(shape, decoder_chunks=list(state.counts),
+                    recompute_method=state.recompute_method,
+                    recompute_num_layers_per_chunk=list(state.recompute_counts)) for state in states)
+                remaining = []
+                for request in pending:
+                    key = plan_signature(request)
+                    if key not in seen:
+                        prediction = evaluate(request)
+                        if prediction is None:
+                            remaining.append(request)
+                        else:
+                            seen.add(key)
+                reasons = (['PARTITION_BUDGET'] if frontier else []) + (['PREDICTION_BUDGET'] if remaining else [])
+                self.family_ledger.record_solver(shape, dict(status='UNKNOWN',
+                    scope='conditional_search_domain', search_complete=not reasons,
+                    termination=reasons or ['EXHAUSTED_DECLARED_DOMAINS'],
+                    search_domain_signature=domain, search_progress=dict(layout_offset=0,
+                        pending_partitions={domain: frontier}, pending_predictions=remaining,
+                        generated_plan_signatures=sorted(seen))), self.cost_revision)
+                scope_records.append(dict(status='UNKNOWN', native_recomputation=controls,
+                    search_domain_signature=domain, statistics=statistics, termination=reasons))
                 continue
             if shape['pp'] * shape['vpp'] == 1:
                 fixed = dict(shape, decoder_chunks=[self.model.num_layers])
@@ -1119,6 +1183,9 @@ class InvestigationControl(PortfolioControl):
             formal_measurement_gate=self.formal_measurement_gate(parent),
             native_recomputation_options=dict(modes=['none', 'full', 'selective-mlp', 'selective'],
                 supported_modules=selective_modules(self.model),
+                per_chunk_full=dict(supported=self.rewriter.supports_chunk_recomputation(request),
+                    methods=['block', 'uniform'],
+                    order='与 decoder_chunks 相同，Block 的 0 表示该 Chunk 关闭 Full 重计算'),
                 selective_policy=dict(recompute_granularity='selective',
                     recompute_modules='Agent选择当前模型支持的非空模块集合'),
                 verification='完整配置分别采集组件成本与逐Rank原生重计算开关；通过完整DAG及显存门槛后正式测量'),
