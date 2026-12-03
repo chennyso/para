@@ -623,6 +623,7 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
                 'search/joint_scope.py', 'search/policy_frontier.py', 'search/execution_comparison.py',
                 'graph/execution_impact.py', 'graph/recompute_effect.py',
                 'search/communication_placement.py', 'search/strategy_evidence.py', 'search/investigation_control.py',
+                'search/parallel_compensation.py',
                 'search/planning_portfolio.py', 'search/complete_partition.py',
                 'search/execution_path_model.py', 'search/graph_action_compiler.py', 'graph/strategy_impact.py',
                 'search/execution_view.py', 'scheduling/native_microbatches.py',
@@ -4233,6 +4234,9 @@ class EvidenceGuidedSearch(InvestigationControl, JointPlanning):
                 prompt_key = 'GraphCandidateReviewAgent'
             role_prompt = compact_prompts[prompt_key]
             shared_knowledge = compact_prompts['common']
+            if prompt_key == 'PlanningJointStrategyAgent':
+                role_prompt += (' parallel_compensation.enabled时，可用compensate_axis固定一个有实际任务依据的'
+                    'TP、PP或CP新值，由控制器在同一预测配额内补全其他维度。使用all和空模块列表。')
         if role == 'ExperimentInvestigationAgent' and schema.__name__ == 'BudgetedExperimentDecision':
             role_prompt = ('你负责从options选择下一项实验，按指定JSON结构返回candidate_id和reason。'
                 '有效配置、预算、容量状态和预测分别记录；可以用合法配置的可验证变化选择探索测量。')
