@@ -1,4 +1,6 @@
 import importlib.util
+from copy import copy
+from dataclasses import asdict
 import faulthandler
 from functools import wraps
 import hashlib
@@ -8,7 +10,9 @@ import sys
 import os
 import time
 from pathlib import Path
+from types import MethodType
 from ddp_overlap import resolve_ddp_overlap, verify_ddp_overlap
+from native_recomputation import RECOMPUTE_REVISION, recomputation_controls, resolve_recomputation
 from training_protocol import optimizer_schedule, training_data_contract
 
 faulthandler.enable(all_threads=True)
@@ -150,6 +154,25 @@ def profile_step_end(self, context):
         native.torch.cuda.nvtx.range_pop()
 
 
+def install_dense_chunk_recomputation(provider, actions, pp):
+    from megatron.core import parallel_state
+
+    native_provide = provider.provide.__func__
+
+    @wraps(native_provide)
+    def provide(self, *args, vp_stage=None, **kwargs):
+        stage = parallel_state.get_pipeline_model_parallel_rank()
+        action = actions[(vp_stage or 0) * pp + stage]
+        chunk_config = copy(self)
+        chunk_config.recompute_granularity = action.granularity
+        chunk_config.recompute_method = action.method
+        chunk_config.recompute_num_layers = action.num_layers
+        chunk_config.recompute_modules = list(action.modules)
+        return native_provide(chunk_config, *args, vp_stage=vp_stage, **kwargs)
+
+    provider.provide = MethodType(provide, provider)
+
+
 def record_ownership(self, context):
     faulthandler.cancel_dump_traceback_later()
     verify_ddp_overlap(context.state.cfg.ddp, resolve_ddp_overlap(REQUEST), rank=native.dist.get_rank())
@@ -180,6 +203,26 @@ def record_ownership(self, context):
     manifest['overlap_grad_reduce'] = context.state.cfg.ddp.overlap_grad_reduce
     manifest['overlap_param_gather'] = context.state.cfg.ddp.overlap_param_gather
     manifest['recompute_num_layers'] = context.state.cfg.model.recompute_num_layers
+    if recomputation_controls(REQUEST):
+        from megatron.core import parallel_state
+
+        stage = parallel_state.get_pipeline_model_parallel_rank()
+        actions = [action for action in resolve_recomputation(REQUEST) if action.pp_rank == stage]
+        if len(self.models) != len(actions):
+            raise ValueError('实际虚拟阶段数量与重计算计划不一致')
+        chunks = []
+        for action, model in zip(actions, self.models):
+            decoder = model.decoder
+            actual = dict(pp_rank=stage, vp_stage=action.vp_stage,
+                layers=tuple(layer.layer_number - 1 for layer in decoder.layers),
+                granularity=decoder.config.recompute_granularity, method=decoder.config.recompute_method,
+                num_layers=decoder.config.recompute_num_layers,
+                modules=tuple(decoder.config.recompute_modules or ()),
+                checkpoint_groups=action.checkpoint_groups)
+            if actual != asdict(action):
+                raise ValueError(f'实际模型 Chunk 重计算与计划不一致：{actual}')
+            chunks.append(actual)
+        manifest['chunk_recomputation'] = dict(revision=RECOMPUTE_REVISION, chunks=chunks)
     if REQUEST.get('recompute') == 'selective':
         selected = list(REQUEST['memory_policy']['recompute_modules'])
         attributes = dict(core_attn='checkpoint_core_attention', mlp='recompute_mlp',
@@ -583,8 +626,6 @@ def pretrain(config, forward_step_func, callbacks):
         cfg.model.cross_entropy_fusion_impl = REQUEST['cross_entropy_impl']
     if 'cross_entropy_fusion' in REQUEST:
         cfg.model.cross_entropy_loss_fusion = REQUEST['cross_entropy_fusion']
-    if REQUEST.get('recompute_num_layers') is not None and cfg.model.recompute_granularity == 'full':
-        cfg.model.recompute_num_layers = REQUEST['recompute_num_layers']
     activation_cpu_offload_layers = int(REQUEST.get('activation_cpu_offload_layers', 0))
     if activation_cpu_offload_layers:
         if cfg.model.pipeline_model_parallel_size > 1:
@@ -679,6 +720,13 @@ def pretrain(config, forward_step_func, callbacks):
             layout[-1].append('loss')
             cfg.model.pipeline_model_parallel_layout = PipelineParallelLayerLayout(layout, pp)
             cfg.model.pipeline_model_parallel_layout.validate_layer_layout(cfg.model.num_layers, cfg.model.mtp_num_layers)
+    if recomputation_controls(REQUEST):
+        if (not isinstance(cfg.model, native.GPTModelProvider) or pattern is not None
+                or cfg.model.mtp_num_layers or cfg.model.fp8 or getattr(cfg.model, 'fp4', None)):
+            raise ValueError('逐 Chunk Full 重计算要求无 MTP 的原生 GPT 模型与非 FP8/FP4 精度')
+        if 'decoder_chunks' not in REQUEST:
+            raise ValueError('逐 Chunk Full 重计算必须提供明确分区')
+        install_dense_chunk_recomputation(cfg.model, resolve_recomputation(REQUEST, counts), pp)
     cfg.dataset.num_workers = 0
     cfg.dataset.persistent_workers = False
     if 'training_data_contract' in REQUEST:

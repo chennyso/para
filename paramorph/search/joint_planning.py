@@ -418,12 +418,21 @@ class JointPlanning:
             max(0, self.config.budget.cpu_prediction_ceiling
                 - self.store.usage().get('cpu_predictions', 0) - limit)))
         prediction_seconds = 0.0
+        replay_budget = replay_limit
+        replayed = {}
 
         def evaluate_continuation(request):
             nonlocal prediction_seconds
+            identity = plan_signature(request)
+            if identity in replayed:
+                return replayed[identity]
+            if len(replayed) >= replay_budget:
+                return None
             before = self.store.usage().get('cpu_seconds', 0.0)
             prediction = self.evaluate_planning_request(request, parent_request)
             prediction_seconds += self.store.usage().get('cpu_seconds', 0.0) - before
+            if prediction is not None:
+                replayed[identity] = prediction
             return prediction
 
         timed_path_reference = None
@@ -441,16 +450,25 @@ class JointPlanning:
                         if self.config.investigation_max_seconds is not None else float('inf')))
                 replay_limit -= 1
 
+        allowed = {} if intent is None else intent.allowed_ranges
+        relations = () if intent is None else intent.module_relations
+        domain = fingerprint(dict(parent=plan_signature(parent_request), values=values, fixed=fixed,
+            allowed=allowed, module_relations=[row.model_dump(mode='json') for row in relations],
+            backend_domains=rewriter.domains, backend_capabilities=rewriter.registry.describe(),
+            backend_sources=self.backend_identity, solver='joint_chunk_recomputation_v1'))
+        family_request = dict(parent_request, **values)
+        progress = self.family_ledger.search_progress(family_request, domain, self.cost_revision)
         result = solver.solve(parent_request, values, evidence_id, fixed_values=fixed, limit=limit,
-            allowed_ranges={} if intent is None else intent.allowed_ranges,
-            module_relations=() if intent is None else intent.module_relations,
+            allowed_ranges=allowed, module_relations=relations,
             preserve=() if intent is None else intent.preserve,
             max_states_per_boundary=self.config.conditional_partition_max_states,
             max_expansions=self.config.conditional_partition_max_expansions,
             max_layouts=self.config.conditional_partition_max_layouts,
             continuation_requests=continuation_requests,
-            continuation_evaluator=evaluate_continuation if continuation_requests else None,
-            max_continuation_evaluations=replay_limit, timed_path_reference=timed_path_reference)
+            continuation_evaluator=evaluate_continuation,
+            max_continuation_evaluations=replay_limit, timed_path_reference=timed_path_reference,
+            search_progress=progress)
+        result['search_domain_signature'] = domain
         if not fixed and (intent is None or (not intent.allowed_ranges and not intent.module_relations)):
             result['scope'] = 'all_family_completions'
         else:
@@ -482,7 +500,7 @@ class JointPlanning:
             counters=result['counters']))
         self.store.charge('partition:' + identifier + ':' + str(time.time_ns()),
             'partition_cpu_seconds', result['partition_exclusive_seconds'])
-        self.family_ledger.record_solver(dict(parent_request, **values), result, self.cost_revision)
+        self.family_ledger.record_solver(family_request, result, self.cost_revision)
         return result
 
     def synchronize_cost_revision(self):

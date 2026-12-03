@@ -5,6 +5,7 @@ from contracts import RewriteIntent, fingerprint
 from search.conditional_partition import REWRITE_FIELDS
 from search.family_state import global_identity
 from core_data_models import MemoryPolicy
+from graph.native_recomputation import inherit_recomputation
 
 
 COMPLETE_FIELDS = ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'vpp', 'micro_batch',
@@ -15,6 +16,7 @@ COMPLETE_FIELDS = ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'vpp', 'micro_batch',
 def complete_request(parent, values):
     submitted = deepcopy(parent)
     submitted.update(values)
+    submitted = inherit_recomputation(submitted, parent, values)
     submitted['offload'] = float(submitted.get('optimizer_offload_fraction', 0.0)) > 0
     return submitted
 

@@ -1,5 +1,5 @@
 from copy import deepcopy
-from itertools import accumulate, product, groupby
+from itertools import accumulate, groupby, islice, product
 import json
 import time
 from typing import Annotated, ClassVar, Literal
@@ -9,11 +9,13 @@ from pydantic import Field, StrictBool, StrictInt, create_model, model_validator
 from contracts import Contract, ModuleRelation, RewriteIntent, fingerprint
 from core_data_models import MemoryPolicy
 from cost.runtime_calibration import configuration
-from graph.native_recomputation import selective_modules
+from graph.native_recomputation import (RECOMPUTE_FIELDS, inherit_recomputation, recomputation_controls,
+                                        resolve_recomputation, selective_modules)
 from graph.bottleneck_analysis import BottleneckGraph
 from graph.strategy_impact import GraphStrategyImpact
 from predictor.profile_database import effective_execution_config, normalized_execution, plan_signature, signature
 from predictor.dag_projection import PROJECTION_REVISION
+from predictor.state_sharding import state_sharding_config
 from region_partition.region_partitioner import RegionPartitioner
 from search.conditional_partition import ConditionalPartitionSolver
 from search.complete_strategy import complete_values
@@ -27,6 +29,8 @@ from search.communication_placement import placement_catalog, placement_families
 from search.graph_exploration import coupled_bottleneck_moves
 from search.graph_action_compiler import GraphActionCompiler, GraphGuidedIntent
 from search.graph_candidate_planner import GraphGuidedCandidatePlanner
+from search.parallel_compensation import (
+    compensation_delta, compensation_ranges, locality_alternative, order_compensations)
 from search.planning_portfolio import PortfolioControl
 from search.seed_planner import SeedPlanner
 from validation.parallel_validator import validate_candidate
@@ -71,6 +75,9 @@ class RuntimeInvestigationRanges(Contract):
     group: list[StrictInt] | None = Field(default=None,
         description='显式调查的原生微批分组；每项取值与PP、DP及MBS联合检查，允许合法的末尾不足整组')
     recompute: list[Literal['none', 'full', 'selective-mlp', 'selective']] | None = None
+    recompute_method: list[Literal['block', 'uniform']] | None = None
+    recompute_num_layers: list[StrictInt] | None = None
+    recompute_num_layers_per_chunk: list[list[StrictInt]] | None = None
     memory_policy: list[MemoryPolicy] | None = Field(default=None,
         description='选择性重计算使用recompute_granularity=selective及明确的非空recompute_modules集合；每项完整策略分别验证')
     optimizer_sharding: list[Literal['distributed', 'replicated']] | None = None
@@ -86,7 +93,7 @@ class RuntimeInvestigationRanges(Contract):
         if self.rank_mapping is not None and self.rank_mapping_ids is not None:
             raise ValueError('每项调查只能指定映射编号或旧格式的显式 Rank 映射')
         for name in ('execution_backend', 'micro_batch', 'group', 'recompute', 'memory_policy', 'optimizer_sharding', 'rank_mapping', 'rank_mapping_ids',
-                     'overlap_grad_reduce', 'overlap_param_gather'):
+                     'overlap_grad_reduce', 'overlap_param_gather', *RECOMPUTE_FIELDS):
             values = getattr(self, name)
             serialized = self.model_dump(mode='json')[name]
             if values is not None and (not values or len({fingerprint(value) for value in serialized}) != len(values)):
@@ -121,6 +128,8 @@ class PlanningInvestigation(Contract):
     possible_side_effects: list[Annotated[str, Field(min_length=1,max_length=180)]] = Field(max_length=32)
     evidence_refs: list[PlanningIdentifier] = Field(min_length=1,max_length=24)
     graph_intent: GraphGuidedIntent | None = None
+    compensate_axis: Literal['tp', 'pp', 'cp'] | None = Field(default=None,
+        description='八卡稠密模型可固定一个改变的并行维度并自动补全其余选择；该维度需提交单一目标值，其他显式范围仍然有效')
 
     @model_validator(mode='after')
     def check_scope(self):
@@ -311,9 +320,18 @@ class InvestigationControl(PortfolioControl):
         return parent
 
     def investigation_shapes(self, action, parent):
-        extra = action.runtime_ranges.model_dump(exclude_none=True, exclude={'overlap_p2p', 'rank_mapping_ids'})
+        parent_request = parent['plan']['backend_config']
+        ranges = action.parallel_ranges.model_dump(exclude_none=True)
+        runtime = action.runtime_ranges.model_dump(exclude_none=True)
+        if action.compensate_axis is not None:
+            if not self.parallel_compensation_enabled() or action.module_scope != 'all':
+                raise ValueError('自动并行补偿需要单节点八卡稠密模型、完整策略权限和all模块范围')
+            ranges, runtime = compensation_ranges(action.compensate_axis, parent_request, ranges,
+                runtime, self.domains, self.planning_optimizer_modes(parent_request))
+        extra = {name: values for name, values in runtime.items()
+            if name not in ('overlap_p2p', 'rank_mapping_ids')}
         if not extra:
-            return self._parallel_investigation_shapes(action, parent)
+            return self._parallel_investigation_shapes(action, parent, ranges)
         if not self.config.planning_full_strategy_enabled:
             raise ValueError('当前实验没有开放完整运行设置')
         fields = list(extra)
@@ -322,6 +340,8 @@ class InvestigationControl(PortfolioControl):
             changed = deepcopy(parent)
             request = changed['plan']['backend_config']
             request.update(dict(zip(fields, values)))
+            request = inherit_recomputation(request, parent_request, fields)
+            changed['plan']['backend_config'] = request
             if request.get('execution_backend', 'megatron_ddp') not in request.get('allowed_execution_backends', ['megatron_ddp']):
                 raise ValueError('执行后端超出当前配置允许的原生后端域')
             allowed_batch = self.domains.get('micro_batch', self.domains.get('micro_batch_size', []))
@@ -359,14 +379,13 @@ class InvestigationControl(PortfolioControl):
                         'selective' if request['recompute'] == 'selective-mlp' else None,
                         recompute_modules=['mlp'] if request['recompute'] == 'selective-mlp' else [])
                 request['memory_policy'] = policy
-            rows, failures = self._parallel_investigation_shapes(action, changed)
+            rows, failures = self._parallel_investigation_shapes(action, changed, ranges)
             shapes.extend(rows)
             rejected.extend(failures)
         return list({plan_signature(shape): shape for shape in shapes}.values()), rejected
 
-    def _parallel_investigation_shapes(self, action, parent):
+    def _parallel_investigation_shapes(self, action, parent, ranges):
         request = parent['plan']['backend_config']
-        ranges = action.parallel_ranges.model_dump(exclude_none=True)
         if any(module < 0 or module >= self.model.num_layers for module in action.movable_module_ids):
             raise ValueError('可变模块超出真实模型范围')
         if action.module_scope == 'selected' and any(
@@ -382,6 +401,9 @@ class InvestigationControl(PortfolioControl):
         if overlaps is not None and not self.config.planning_execution_context_enabled:
             raise ValueError('当前调查入口没有启用运行设置范围')
         overlap_values = [runtime_source.get('overlap_p2p', False)] if overlaps is None else overlaps
+        if (action.compensate_axis is not None and overlaps is None
+                and self.config.planning_execution_context_enabled and self.config.planning_runtime_scope == 'open'):
+            overlap_values = [False, True]
         for values in product(*(ranges.get(name, [request[name]]) for name in names), overlap_values):
             candidate = dict(request, **dict(zip(names, values[:-1])), overlap_p2p=values[-1])
             if self.model.num_experts is None:
@@ -417,7 +439,9 @@ class InvestigationControl(PortfolioControl):
                     rejected.append(dict(code='FSDP_NATIVE_OVERLAP_CONSTRAINT', differences=conflicts))
                     continue
                 candidate.update(states[0])
-            if any(candidate[name] not in ranges[name] for name in ('dp', 'expert_dp') if name in ranges):
+            closure_domains = self.domains if action.compensate_axis else {}
+            if any(candidate[name] not in ranges.get(name, closure_domains.get(name, [candidate[name]]))
+                    for name in ('dp', 'expert_dp')):
                 continue
             if candidate['global_batch'] % (candidate['dp'] * candidate['micro_batch']):
                 rejected.append(dict(values=dict(zip(names, values)), reason='global_batch_divisibility'))
@@ -448,7 +472,31 @@ class InvestigationControl(PortfolioControl):
                 quotient, remainder = divmod(self.model.num_layers, slots)
                 candidate['decoder_chunks'] = [quotient + (index < remainder) for index in range(slots)]
                 candidate['pipeline_schedule'] = '1f1b' if candidate['vpp'] == 1 else 'interleaved_1f1b'
+            explicit = {name for name in RECOMPUTE_FIELDS if getattr(action.runtime_ranges, name) is not None}
+            if candidate['decoder_chunks'] != request['decoder_chunks'] or candidate['pp'] != request['pp']:
+                if not explicit:
+                    candidate = inherit_recomputation(candidate, request, ())
+            if explicit:
+                controls = recomputation_controls(candidate)
+                if controls.get('recompute_method') == 'block':
+                    minima = controls.get('recompute_num_layers_per_chunk')
+                    if minima is None and 'recompute_num_layers' in controls:
+                        minima = [controls['recompute_num_layers']] * slots
+                    if (minima is not None and len(minima) == slots
+                            and any(needed > count for needed, count in zip(minima, candidate['decoder_chunks']))):
+                        counts = [max(1, count) for count in minima]
+                        if sum(counts) <= self.model.num_layers:
+                            for _ in range(self.model.num_layers - sum(counts)):
+                                counts[counts.index(min(counts))] += 1
+                            candidate['decoder_chunks'] = counts
+                try:
+                    resolve_recomputation(candidate)
+                except ValueError as error:
+                    rejected.append(dict(code='NATIVE_CHUNK_RECOMPUTATION_CONSTRAINT', reason=str(error)))
+                    continue
             if candidate['vpp'] == 1:
+                if action.compensate_axis is not None and overlaps is not None and False not in overlaps:
+                    continue
                 candidate['overlap_p2p'] = False
             if candidate['overlap_p2p'] != request.get('overlap_p2p', False):
                 candidate['batch_p2p_comm'] = not candidate['overlap_p2p']
@@ -471,8 +519,28 @@ class InvestigationControl(PortfolioControl):
                     submitted_rank_mapping=candidate['rank_mapping'] if mapping_ids is None else None,
                     allowed_mappings=placement_catalog(candidate, self.topology.devices)))
                 continue
+            if action.compensate_axis is not None and mapping_ids is None and action.runtime_ranges.rank_mapping is None:
+                if candidate.get('execution_backend') == 'megatron_fsdp':
+                    matches = [item for item in placements if item['request']['rank_mapping'] == list(range(world))]
+                else:
+                    alternative = locality_alternative(matches[0], placements, self.topology.devices)
+                    if alternative is not None:
+                        matches.append(alternative)
             for placement in matches:
                 mapped = placement['request']
+                if action.compensate_axis is not None:
+                    for group in groups if mapped['vpp'] > 1 else (mapped['group'],):
+                        variant = dict(mapped, group=group)
+                        try:
+                            native = self.rewriter.candidate(variant)
+                            state_sharding_config(variant, native.parallel_config)
+                        except ValueError as error:
+                            rejected.append(dict(values=compensation_delta(request, variant,
+                                action.compensate_axis), reason=error.args[0]))
+                            continue
+                        self.require_fixed_training_semantics(request, variant)
+                        shapes.append(variant)
+                    continue
                 regions = RegionPartitioner(self.model, configuration(mapped)).from_counts(mapped['decoder_chunks'])
                 valid, errors = validate_candidate(configuration(mapped), self.model, self.topology, regions)
                 if not valid:
@@ -546,7 +614,7 @@ class InvestigationControl(PortfolioControl):
                 evidence_refs=list(dict.fromkeys([*action.graph_intent.evidence_refs, impact['impact_id']]))))
             action = action.model_copy(update=dict(graph_intent=graph_intent))
             compiler = GraphActionCompiler(impact)
-            for shape in shapes:
+            for shape in shapes[:1] if action.compensate_axis else shapes:
                 compiler.compile(action.graph_intent, parent['plan']['backend_config'], shape,
                     action.parallel_ranges.model_dump(exclude_none=True),
                     action.runtime_ranges.model_dump(exclude_none=True))
@@ -600,10 +668,16 @@ class InvestigationControl(PortfolioControl):
             for slot, (start, end) in enumerate(zip(boundaries, boundaries[1:]))
             if (modules := [module for module in range(start, end) if module not in movable]))
 
+    def parallel_compensation_enabled(self):
+        return (self.config.planning_full_strategy_enabled and self.topology.num_nodes == 1
+            and self.topology.num_gpus == 8 and self.model.num_experts is None)
+
     def execute_investigation(self, action):
         self.check_walltime()
-        action, parent, shapes, rejected = self.validate_investigation(action)
         started = time.perf_counter()
+        action, parent, shapes, rejected = self.validate_investigation(action)
+        if action.compensate_axis is None:
+            started = time.perf_counter()
         usage = self.store.usage()
         requested = action.budget
         remaining_seconds = max(0.0, self.config.budget.walltime_ceiling - self.store.search_seconds())
@@ -619,13 +693,30 @@ class InvestigationControl(PortfolioControl):
             seconds=seconds)
         deadline = started + seconds if seconds is not None else float('inf')
         identity = fingerprint(dict(action=action.model_dump(mode='json'), cost_revision=self.cost_revision,
-            prior_usage=usage, implementation='planning_investigation_v1'))
+            prior_usage=usage, implementation='parallel_compensation_v1' if action.compensate_axis
+            else 'planning_investigation_v1'))
         profiles = [json.loads(row[0]) for row in self.predictor.database.connection.execute('SELECT document FROM profiles')]
         solver = ConditionalPartitionSolver(self.rewriter, profiles, backend_source_hashes=self.backend_identity,
             boundary_index=self.execution_boundary_index(),backend_source_resolver=self.native_profile_source_hashes)
         reference = getattr(self, '_planning_projection_reference', parent['plan']['backend_config'])
         if not hasattr(self, '_planning_registered'):
             self._planning_registered = {plan_signature(row['plan']['backend_config']): row for row in self.store.trials()}
+        compensation = None
+        partition_engine = self.config.planning_partition_engine
+        if action.compensate_axis is not None:
+            original = parent['plan']['backend_config']
+            known = {plan_signature(row['plan']['backend_config']) for row in self.store.trials()
+                if (row.get('measurement') or {}).get('performance_eligible') is True
+                or (row.get('failure') or {}).get('retry_eligibility') == 'requires_changed_execution'}
+            pending = [shape for shape in shapes if plan_signature(shape) not in known]
+            representatives = min(grant['candidates'], grant['full_evaluations'])
+            admitted = list(islice(order_compensations(original, pending, action.compensate_axis), representatives))
+            compensation = dict(axis=action.compensate_axis, legal_shapes=len(shapes),
+                known_outcomes=len(shapes) - len(pending), offered_shapes=len(admitted),
+                representative_plans=[plan_signature(shape) for shape in admitted],
+                local_partition_agent_calls=0, evaluated_by='complete_dag', search_complete=False)
+            shapes = admitted
+            partition_engine = 'path'
         evaluated, retained, expanded, scope_records = {}, {}, 0, []
         completed_evaluations = []
         missing_cost_signature, repeated_missing_costs = None, 0
@@ -635,6 +726,13 @@ class InvestigationControl(PortfolioControl):
 
         def evaluate(candidate,candidate_graph=None):
             nonlocal missing_cost_signature, repeated_missing_costs
+            candidate_key = plan_signature(candidate)
+            if compensation is not None:
+                if candidate_key in known:
+                    return None
+                if candidate_key in evaluated:
+                    cached = evaluated[candidate_key][1]
+                    return cached if cached['planning_evaluation']['within_global_budget'] else None
             count = self.store.usage().get('cpu_predictions', 0) - usage.get('cpu_predictions', 0)
             if time.perf_counter() >= deadline or count >= grant['full_evaluations']:
                 return None
@@ -644,7 +742,6 @@ class InvestigationControl(PortfolioControl):
             if result is not None:
                 result = dict(result, planning_prediction_new=(
                     self.store.usage().get('cpu_predictions', 0) - usage.get('cpu_predictions', 0) > count))
-                candidate_key = plan_signature(candidate)
                 existing = self._planning_registered.get(candidate_key)
                 if existing is None:
                     intent = RewriteIntent(operation='JointTransform', values=complete_values(candidate),
@@ -652,6 +749,8 @@ class InvestigationControl(PortfolioControl):
                         hypothesis=action.hypothesis, evidence_refs=action.evidence_refs)
                     rewrite = self.rewriter.complete_and_rewrite(parent['plan']['backend_config'], intent,
                         limit=1, allow_unchanged=True)[0]
+                    if compensation is not None and plan_signature(rewrite['request']) != candidate_key:
+                        raise ValueError('完整原生补偿的编译配置与已预测配置不同')
                     rewrite['proposal_kind'] = 'planning_investigation'
                     existing = self.register_constraint_candidate(rewrite, parent, intent)
                 self.store.record_session_time(self.session_id, time.perf_counter() - self.started)
@@ -660,7 +759,7 @@ class InvestigationControl(PortfolioControl):
                     completed_search_seconds=completed_seconds,
                     within_global_budget=completed_seconds <= self.config.budget.walltime_ceiling,
                     action_admission_deadline_seconds=grant['seconds']))
-                evaluated[plan_signature(candidate)] = (deepcopy(candidate), result)
+                evaluated[candidate_key] = (deepcopy(candidate), result)
                 if (existing.get('prediction') or {}).get('cost_database_revision') != self.cost_revision:
                     existing = self.store.update_trial(existing['trial_id'], prediction=result,
                         validation=(existing.get('validation') or {}) | result['validation'],
@@ -680,13 +779,17 @@ class InvestigationControl(PortfolioControl):
                 completed_evaluations.append(dict(plan_signature=plan_signature(candidate),
                     decoder_chunks=candidate['decoder_chunks'],
                     values={name: candidate[name] for name in ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'expert_dp', 'vpp', 'group', 'overlap_p2p',
-                        'micro_batch', 'recompute', 'optimizer_sharding', 'rank_mapping')},
+                        'micro_batch', 'recompute', 'optimizer_sharding', 'rank_mapping')}
+                        | recomputation_controls(candidate),
                     status=result['prediction_status'], step_time_ms=result['performance'].get('step_time_ms'),
                     module_profile_request_id=profile_request_id,
                     completed_search_seconds=completed_seconds,
                     within_global_budget=result['planning_evaluation']['within_global_budget']))
                 completed_evaluations[-1]['candidate_origin'] = current_origin
                 completed_evaluations[-1]['new_prediction'] = result['planning_prediction_new']
+                if compensation is not None:
+                    completed_evaluations[-1]['compensation'] = compensation_delta(
+                        parent['plan']['backend_config'], candidate, action.compensate_axis)
                 self.store.add_search_state('PLANNING_EVALUATION', dict(action_id=identity,
                     action=action.model_dump(mode='json'), candidate_id=existing['trial_id'],
                     evaluation=completed_evaluations[-1]))
@@ -732,16 +835,64 @@ class InvestigationControl(PortfolioControl):
                     break
                 seeded_requests.append(seeded)
                 seeded_reports[plan_signature(seeded)] = seeded_report
+            if compensation is not None:
+                current_origin = 'parallel_compensation'
+                seed_prediction = evaluate(shape)
+                if seed_prediction is not None:
+                    seeded_reports[plan_signature(shape)] = seed_prediction
+                    seeded_requests.append(shape)
+                if (seeded_reports and all(row['prediction_status'] == 'NEEDS_PROFILE'
+                        for row in seeded_reports.values()) and solver._profile(shape, include_state=False) is None):
+                    scope_records.append(dict(status='DEFERRED_MISSING_MODULE_COST',
+                        plan_signature=plan_signature(shape), prediction_quota=shape_prediction_limit))
+                    continue
             if grant['expansions'] - expanded < shape['pp'] * shape['vpp']:
                 scope_records.append(dict(status='UNKNOWN', reason='expansion_budget',
                     explicit_layout_evaluations=len(seeded_reports)))
+                continue
+            controls = recomputation_controls(shape)
+            if (any(getattr(action.runtime_ranges, name) is not None for name in RECOMPUTE_FIELDS)
+                    and shape['recompute'] == 'full'):
+                current_origin = 'joint_partition_recomputation'
+                domain = fingerprint(dict(layout=plan_signature(shape), controls=controls,
+                    relations=[relation.model_dump(mode='json') for relation in relations],
+                    solver='joint_chunk_recomputation_v1'))
+                progress = self.family_ledger.search_progress(shape, domain, self.cost_revision)
+                joint_budget = min(grant['expansions'] - expanded, max(shape['pp'] * shape['vpp'] + 1,
+                    shape_prediction_limit * shape['pp'] * shape['vpp'] + 1))
+                prior = progress.get('pending_partitions', {}).get(domain)
+                states, statistics, frontier = solver._joint_recomputation(
+                    shape, relations, controls, {}, joint_budget, prior, deadline=deadline)
+                expanded += statistics['expansions']
+                pending = list(progress.get('pending_predictions', []))
+                seen = set(progress.get('generated_plan_signatures', []))
+                pending.extend(dict(shape, decoder_chunks=list(state.counts),
+                    recompute_method=state.recompute_method,
+                    recompute_num_layers_per_chunk=list(state.recompute_counts)) for state in states)
+                remaining = []
+                for request in pending:
+                    key = plan_signature(request)
+                    if key not in seen:
+                        prediction = evaluate(request)
+                        if prediction is None:
+                            remaining.append(request)
+                        else:
+                            seen.add(key)
+                reasons = (['PARTITION_BUDGET'] if frontier else []) + (['PREDICTION_BUDGET'] if remaining else [])
+                self.family_ledger.record_solver(shape, dict(status='UNKNOWN',
+                    scope='conditional_search_domain', search_complete=not reasons,
+                    termination=reasons or ['EXHAUSTED_DECLARED_DOMAINS'],
+                    search_domain_signature=domain, search_progress=dict(layout_offset=0,
+                        pending_partitions={domain: frontier}, pending_predictions=remaining,
+                        generated_plan_signatures=sorted(seen))), self.cost_revision)
+                scope_records.append(dict(status='UNKNOWN', native_recomputation=controls,
+                    search_domain_signature=domain, statistics=statistics, termination=reasons))
                 continue
             if shape['pp'] * shape['vpp'] == 1:
                 fixed = dict(shape, decoder_chunks=[self.model.num_layers])
                 current_origin = 'fixed_layout'
                 full = CompletePartitionSearch(self.model.num_layers, fixed, None, relations,
-                    evaluate,deadline,(),{},engine='path' if self.config.planning_partition_engine=='frontier'
-                        else self.config.planning_partition_engine)
+                    evaluate, deadline, (), {}, engine='path' if partition_engine == 'frontier' else partition_engine)
                 statistics = full.run(shape_prediction_limit, grant['expansions'] - expanded)
                 scope_records.append(dict(global_values={name: fixed[name] for name in (
                     'tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'expert_dp', 'vpp', 'group', 'overlap_p2p',
@@ -749,7 +900,7 @@ class InvestigationControl(PortfolioControl):
                     statistics=statistics, continuation=dict(engine='fixed_layout',
                         evaluations=statistics['evaluations'])))
                 continue
-            if self.config.planning_partition_engine=='frontier':
+            if partition_engine == 'frontier':
                 current_origin = 'frontier_program'
                 profile = solver._profile(shape)
                 reference_report = seeded_reports.get(plan_signature(shape))
@@ -802,7 +953,7 @@ class InvestigationControl(PortfolioControl):
             current_origin = 'native_reference'
             reference_report = donor_reports.get(plan_signature(shape))
             if reference_report is None and (self.config.planning_budget_allocation == 'completion_reserve'
-                    or self.config.planning_partition_engine == 'path'):
+                    or partition_engine == 'path'):
                 reference_report = evaluate(shape)
             if reference_report is not None:
                 donor_reports[plan_signature(shape)] = reference_report
@@ -810,11 +961,16 @@ class InvestigationControl(PortfolioControl):
                         and reference_report['performance'].get('step_time_ms') is not None
                         and reference_report['memory'].get('admission') != 'REJECT_OOM'):
                     donor_scores[plan_signature(shape)] = reference_report['performance']['step_time_ms']
-            current_origin = self.config.planning_partition_engine + '_reconstruction'
-            if self.config.planning_partition_engine in ('complete', 'path'):
+            current_origin = partition_engine + '_reconstruction'
+            if partition_engine in ('complete', 'path'):
+                consumed = int(self.store.usage().get('cpu_predictions', 0)
+                    - usage.get('cpu_predictions', 0) - shape_prediction_start)
+                if compensation is not None and consumed >= shape_prediction_limit:
+                    scope_records.append(dict(status='REPRESENTATIVE_PROJECTED', prediction_quota=shape_prediction_limit))
+                    continue
                 full = CompletePartitionSearch(self.model.num_layers, shape, profile, relations,
                     evaluate, deadline, donors, donor_scores, reports=donor_reports,
-                    graph_loader=self.load_prediction_graph, engine=self.config.planning_partition_engine,
+                    graph_loader=self.load_prediction_graph, engine=partition_engine,
                     gpu_capacity_per_physical_rank={row['physical_rank']: row['capacity_bytes']
                         for row in self.topology.devices} if self.topology.devices else None,
                     preferred_boundaries=compiled['preferred_boundaries'] if compiled else ())
@@ -829,7 +985,7 @@ class InvestigationControl(PortfolioControl):
                     'micro_batch', 'recompute', 'optimizer_sharding')},
                     fixed_module_count=sum(len(row.module_ids) for row in relations),
                     prediction_quota=shape_prediction_limit,
-                    statistics=statistics, continuation=dict(engine=self.config.planning_partition_engine,
+                    statistics=statistics, continuation=dict(engine=partition_engine,
                         evaluations=statistics['evaluations'])))
                 continue
             remaining_queries = max(0, grant['full_evaluations'] - int(
@@ -881,6 +1037,8 @@ class InvestigationControl(PortfolioControl):
             deferred_cost_contexts=deferred_cost_contexts,
             cost_revision=self.cost_revision, projection_reference=plan_signature(reference),
             time_budget_semantics='deadline_for_admitting_work_nonpreemptive_evaluations_fully_charged')
+        if compensation is not None:
+            receipt['compensation'] = compensation
         self.store.add_evidence(identity, 'PREDICTED', receipt)
         self.store.add_search_state('PLANNING_INVESTIGATION', receipt)
         return receipt
@@ -1019,9 +1177,15 @@ class InvestigationControl(PortfolioControl):
             'sequence', 'global_batch', 'recompute', 'pipeline_schedule', 'overlap_p2p', 'rank_mapping')},
             model_module_types=[kind.value for kind in self.model.layer_types], source_costs=source,
             parent_memory_policy=request.get('memory_policy'),
+            parallel_compensation=dict(enabled=self.parallel_compensation_enabled(),
+                anchor_axes=['tp', 'pp', 'cp'], explicit_ranges_preserved=True,
+                selection='native_completions_then_budgeted_DAG_projection'),
             formal_measurement_gate=self.formal_measurement_gate(parent),
             native_recomputation_options=dict(modes=['none', 'full', 'selective-mlp', 'selective'],
                 supported_modules=selective_modules(self.model),
+                per_chunk_full=dict(supported=self.rewriter.supports_chunk_recomputation(request),
+                    methods=['block', 'uniform'],
+                    order='与 decoder_chunks 相同，Block 的 0 表示该 Chunk 关闭 Full 重计算'),
                 selective_policy=dict(recompute_granularity='selective',
                     recompute_modules='Agent选择当前模型支持的非空模块集合'),
                 verification='完整配置分别采集组件成本与逐Rank原生重计算开关；通过完整DAG及显存门槛后正式测量'),

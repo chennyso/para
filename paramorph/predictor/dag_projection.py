@@ -12,6 +12,7 @@ from cost.runtime_calibration import configuration
 from ddp_overlap import DDP_OVERLAP_FIELDS
 from graph.process_groups import process_groups
 from graph.recompute_effect import resolve_recompute_effect
+from graph.native_recomputation import recomputation_controls, resolve_recomputation
 from predictor.profile_database import normalized_execution, plan_signature, same_training_plan
 from predictor.communication_cost import bind_candidate_execution_conditions
 from predictor.ddp_buckets import compile_bucket_tasks
@@ -599,16 +600,20 @@ class DAGProjector:
                     'Distributed Optimizer与Megatron-FSDP状态分片互斥'])
         return output
 
-    def _activation_bytes(self, layers, rank, config, request):
+    def _activation_bytes(self, layers, rank, config, request, action=None):
         tokens = config.micro_batch_size * config.sequence_length // config.cp
         local = tokens // config.tp if config.use_sequence_parallel else tokens
         hidden, width = self.model.hidden_size, DTYPE_BYTES[self.dtype]
-        if request['recompute'] == 'full':
+        if request['recompute'] == 'full' and action is None:
             return (len(layers) + 1) * local * hidden * width
         if self.model.module_kinds is not None:
             self.memory_missing.add('hybrid_module_saved_activation_lifetimes')
             return (len(layers) + 1) * local * hidden * width
+        checkpointed = set() if action is None else {layer for group in action.checkpoint_groups for layer in group}
         total = (len(layers) + 1) * local * hidden * width
+        if checkpointed:
+            self.memory_missing.add('native_recomputation_saved_tensor_lifetimes')
+            total = (len(layers) - len(checkpointed) + len(action.checkpoint_groups) + 1) * local * hidden * width
         dimension = self.model.head_dimension or hidden // self.model.num_attention_heads
         heads = self.model.num_attention_heads // config.tp
         kv = max(1, (self.model.num_query_groups or self.model.num_attention_heads) // config.tp)
@@ -620,6 +625,8 @@ class DAGProjector:
         if recomputed:
             self.memory_missing.add('selective_saved_tensor_lifetimes:' + ','.join(sorted(recomputed)))
         for layer in layers:
+            if layer in checkpointed:
+                continue
             total += tokens * ((heads + 2 * kv) * dimension + heads * dimension) * width
             total += local * hidden * width * 2
             is_moe = self.model.layer_types[layer] == LayerType.MOE
@@ -639,6 +646,13 @@ class DAGProjector:
                     and 'core_attn' not in recomputed):
                 total += config.micro_batch_size * heads * config.sequence_length // config.cp * config.sequence_length * width
         return total
+
+    def _recomputation_workspace(self, action, rank, config, request):
+        if action is None or not action.checkpoint_groups:
+            return 0
+        uncheckpointed = dict(request, recompute='none')
+        return max(self._activation_bytes(group, rank, config, uncheckpointed)
+                   for group in action.checkpoint_groups)
 
     def _native_tasks(self, graph, request, config, regions):
         if graph is None:
@@ -956,6 +970,10 @@ class DAGProjector:
                 buffer(f'activation:{key}', [task.rank], task.metadata['activation_bytes'],
                        start, times[release][1], 'saved_activation',
                        aliases=['pipeline_receive_input_is_saved_region_input'])
+            if task.task_type == TaskType.BACKWARD_COMPUTE:
+                buffer(f'recomputation:{key}', [task.rank],
+                       task.metadata.get('recomputation_workspace_bytes', 0), start, end,
+                       'checkpoint_group_reexecution_workspace')
             if task.task_type in (TaskType.FORWARD_COMPUTE, TaskType.BACKWARD_COMPUTE, TaskType.OPTIMIZER_STEP):
                 buffer(f'workspace:{key}', [task.rank], workspace, start, end, 'kernel_workspace')
             if task.task_type == TaskType.PP_P2P_SEND:
@@ -1072,13 +1090,18 @@ class DAGProjector:
             if request.get('checkpoint'):
                 missing.append('checkpoint_load_buffer')
         activation_by_rank = {}
+        actions = {action.layers[0]: action for action in resolve_recomputation(request)} if recomputation_controls(request) else {}
         for rank in range(config.world_size):
             stage = rank // lanes
             local_regions = [region for region in regions if region.pp_rank == stage]
             activation = sum(self._activation_bytes(
-                list(range(region.layer_start, region.layer_end)), rank, config, request)
+                list(range(region.layer_start, region.layer_end)), rank, config, request,
+                actions.get(region.layer_start))
                 for region in local_regions) * config.num_microbatches
-            activation_by_rank[rank] = activation + payload * 4 + communication_workspace
+            temporary = max((self._recomputation_workspace(actions.get(region.layer_start), rank, config, request)
+                             for region in local_regions), default=0)
+            activation_by_rank[rank] = activation + temporary + payload * 4 + communication_workspace
+        missing = sorted(set(missing) | self.memory_missing)
         phases = phased_memory_bounds(counts, config, request, activation_by_rank,
             workspace, reserve, checkpoint_buffer_bytes=checkpoint_buffer)
         peaks, breakdown, headroom = {}, {}, {}
@@ -1170,6 +1193,7 @@ class DAGProjector:
         started = time.perf_counter()
         config = self.prepare_cost_surfaces(request, cost_mode, blind=blind)
         regions = RegionPartitioner(self.model, config).from_counts(request['decoder_chunks'])
+        actions = {action.layers[0]: action for action in resolve_recomputation(request)} if recomputation_controls(request) else {}
         costs, tasks = [], {}
         source, tasks, unsupported = self._native_tasks(candidate_graph, request, config, regions)
         if unsupported is None and request.get('execution_backend', 'megatron_ddp') == 'megatron_fsdp':
@@ -1209,6 +1233,9 @@ class DAGProjector:
                 phase = 'forward' if task.task_type == TaskType.FORWARD_COMPUTE else 'backward'
                 region = regions[task.region_id]
                 layers = list(range(region.layer_start, region.layer_end))
+                action = actions.get(region.layer_start)
+                selected_layers = (set(layers) if action is None else
+                    {layer for group in action.checkpoint_groups for layer in group})
                 durations = []
                 for layer in layers:
                     cache_key = (layer, phase, task.rank)
@@ -1219,7 +1246,8 @@ class DAGProjector:
                     else:
                         reused_components.extend(layer_cache[cache_key][1])
                     durations.append(layer_cache[cache_key][0])
-                    if phase == 'backward' and request['recompute'] == 'full' and self.reusable_profile is None:
+                    if (phase == 'backward' and request['recompute'] == 'full'
+                            and self.reusable_profile is None and layer in selected_layers):
                         recompute_key = (layer, 'recomputation', task.rank)
                         if recompute_key not in layer_cache:
                             layer_cost_start = len(costs)
@@ -1244,7 +1272,9 @@ class DAGProjector:
                     recompute_policy=request['recompute'],
                     recompute_modules=list(resolve_recompute_effect(request, layers[0] if layers else -1).modules),
                     measured_composite_includes_recomputation=self.reusable_profile is not None,
-                    activation_bytes=self._activation_bytes(layers, task.rank, config, request))
+                    checkpoint_groups=[] if action is None else [list(group) for group in action.checkpoint_groups],
+                    activation_bytes=self._activation_bytes(layers, task.rank, config, request, action),
+                    recomputation_workspace_bytes=self._recomputation_workspace(action, task.rank, config, request))
                 overhead = self._region_overhead(task.region_id, phase, config, costs)
                 if overhead is not None:
                     task.duration = self._total((task.duration, overhead))

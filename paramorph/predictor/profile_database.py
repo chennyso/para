@@ -6,6 +6,7 @@ import statistics
 from dataclasses import asdict
 from pathlib import Path
 from core_data_models import MemoryPolicy
+from graph.native_recomputation import RECOMPUTE_FIELDS, recomputation_controls, recomputation_identity
 from ddp_overlap import DDP_OVERLAP_FIELDS, resolve_ddp_overlap
 from experiments.training_protocol import optimizer_schedule, training_data_contract
 
@@ -31,7 +32,7 @@ EXECUTION_FIELDS += ('execution_backend', 'fsdp_sharding_strategy', 'dense_shard
 EXECUTION_FIELDS += ('pipeline_dtype', 'sequence_parallel', 'clip_grad')
 EXECUTION_FIELDS += ('main_grads_dtype', 'main_params_dtype', 'exp_avg_dtype', 'exp_avg_sq_dtype')
 EXECUTION_FIELDS += DDP_OVERLAP_FIELDS
-PROFILE_SIGNATURE_REVISION = 'native_backend_effective_execution_v7'
+PROFILE_SIGNATURE_REVISION = 'native_backend_effective_execution_v8'
 
 
 def resolved_cuda_connections(request):
@@ -79,9 +80,13 @@ def normalized_execution(request):
         resolved['gpus_per_worker'] = request['gpus_per_worker']
     if request.get('memory_policy') is not None:
         resolved['memory_policy'] = asdict(MemoryPolicy(**request['memory_policy']))
+        for field in RECOMPUTE_FIELDS:
+            resolved['memory_policy'].pop(field)
         for field in ('activation_offload_modules', 'recompute_modules'):
             resolved['memory_policy'][field] = list(resolved['memory_policy'][field])
         default_full = asdict(MemoryPolicy(recompute_granularity='full', reuse_activation_slots=False))
+        for field in RECOMPUTE_FIELDS:
+            default_full.pop(field)
         for field in ('activation_offload_modules', 'recompute_modules'):
             default_full[field] = list(default_full[field])
         if (request.get('execution_backend', 'megatron_ddp') == 'megatron_ddp'
@@ -152,7 +157,9 @@ def effective_execution_config(request):
     schedule = native_schedule_settings(request)
     for key in ('group', 'overlap_p2p', 'batch_p2p_comm', 'overlap_p2p_comm_warmup_flush'):
         effective[key] = schedule[key]
-    effective['recompute_num_layers'] = request.get('recompute_num_layers') if request['recompute'] == 'full' else None
+    effective['recompute_num_layers'] = None
+    if request['recompute'] == 'full' and recomputation_controls(request):
+        effective['recomputation'] = recomputation_identity(request)
     return effective
 
 
@@ -203,6 +210,20 @@ def profile_execution_request(document, source=None):
             if bound:
                 break
     return dict(request, **(bound or {}))
+
+
+def recomputation_profile_verified(document):
+    request = document['request']
+    if not recomputation_controls(request):
+        return True
+    return (document.get('recomputation_events_verified') is True
+            and 'native_recomputation.py' in document.get('source_hashes', {}))
+
+
+def profile_signature(document, request):
+    if not recomputation_profile_verified(document):
+        return 'unverified-recomputation:' + document['id']
+    return signature(request)
 
 
 def backend_reuse_evidence(request, profile):
@@ -263,8 +284,9 @@ class ProfileDatabase:
         if signature_revision is None or signature_revision[0] != PROFILE_SIGNATURE_REVISION:
             for identifier, encoded, source in self.connection.execute('SELECT profiles.id, document, directory '
                     'FROM profiles LEFT JOIN profile_sources ON profiles.id=profile_sources.profile_id'):
+                document = json.loads(encoded)
                 self.connection.execute('UPDATE profiles SET signature=? WHERE id=?',
-                    (signature(profile_execution_request(json.loads(encoded), source)), identifier))
+                    (profile_signature(document, profile_execution_request(document, source)), identifier))
             self.connection.execute('INSERT OR REPLACE INTO database_metadata VALUES (?, ?)',
                 ('profile_signature_revision', PROFILE_SIGNATURE_REVISION))
         self.connection.commit()
@@ -282,7 +304,7 @@ class ProfileDatabase:
             if json.loads(json.dumps(previous, allow_nan=False)) != comparable:
                 raise ValueError('同一测量身份对应不同证据')
         self.connection.execute('INSERT OR IGNORE INTO profiles VALUES (?, ?, ?)',
-            (document['id'], signature(profile_execution_request(document)), encoded))
+            (document['id'], profile_signature(document, profile_execution_request(document)), encoded))
         self.connection.commit()
 
     def add_communication(self, identifier, benchmark):
@@ -471,7 +493,7 @@ class ProfileDatabase:
             raise ValueError('成本证据的实际Trace来源目录发生变化')
         self.connection.execute('INSERT OR IGNORE INTO profile_sources VALUES (?, ?)', (profile_id, str(directory)))
         self.connection.execute('UPDATE profiles SET signature=? WHERE id=?',
-            (signature(self.profile_request(document, directory)), profile_id))
+            (profile_signature(document, self.profile_request(document, directory)), profile_id))
         self.connection.commit()
 
     def matches(self, profile_id, request):
@@ -506,12 +528,15 @@ class ProfileDatabase:
         target = normalized_execution(request)
         for identifier, encoded in self.connection.execute('SELECT id, document FROM profiles ORDER BY id'):
             document = json.loads(encoded)
+            if not recomputation_profile_verified(document):
+                continue
             measured_request = self.profile_request(document)
             if (measured_request.get('paramorph_fsdp_component_isolation')
                     and not request.get('paramorph_fsdp_component_isolation')):
                 continue
             previous = normalized_execution(measured_request)
-            if measured_request.get('recompute_num_layers') != request.get('recompute_num_layers'):
+            if (effective_execution_config(measured_request).get('recomputation')
+                    != effective_execution_config(request).get('recomputation')):
                 continue
             if blind and same_training_plan(measured_request, request):
                 continue

@@ -3,7 +3,7 @@ from pydantic import TypeAdapter
 
 from contracts import RewriteIntent, fingerprint
 from core_data_models import MemoryPolicy
-from graph.native_recomputation import selective_modules
+from graph.native_recomputation import inherit_recomputation, selective_modules
 from predictor.profile_database import plan_signature
 from search.complete_strategy import compile_complete_strategy, complete_values
 
@@ -71,6 +71,7 @@ class PolicyFrontier:
                     candidate['memory_policy'] = dict(candidate.get('memory_policy') or {},
                         recompute_granularity=None if mode == 'none' else 'selective' if mode.startswith('selective') else mode,
                         recompute_modules=modules)
+                    candidate = inherit_recomputation(candidate, request, ())
                     if 'memory_policy' in scope.allowed_ranges:
                         adapter = TypeAdapter(MemoryPolicy)
                         actual = adapter.dump_python(adapter.validate_python(candidate['memory_policy']))

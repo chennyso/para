@@ -118,6 +118,9 @@ class MemoryPolicy:
     cpu_memory_budget_bytes: Optional[int] = None
     prefetch_distance: int = 0
     reuse_activation_slots: bool = True
+    recompute_method: Optional[Literal['block', 'uniform']] = None
+    recompute_num_layers: Optional[int] = None
+    recompute_num_layers_per_chunk: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self):
         if not 0 <= self.optimizer_offload_fraction <= 1 or not 0 <= self.activation_offload_fraction <= 1:

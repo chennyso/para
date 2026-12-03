@@ -12,6 +12,7 @@ from cost.cost_model import ExecutionCostModel, MissingCalibration
 from cost.runtime_calibration import configuration
 from scheduling.schedule_simulator import ScheduleCostEvaluator
 from scheduling.native_schedule_lowerer import native_stage_sequence
+from graph.native_recomputation import recomputation_controls, resolve_recomputation, verify_recomputed_layers
 from .profile_database import ProfileDatabase, normalized_execution, signature, plan_signature, observed_ddp_overlap
 from .graph_delta import graph_delta, profile_key
 from .compute_cost import KernelCostSurface
@@ -386,6 +387,10 @@ class FastPredictor:
         sample_sets = defaultdict(list)
         region_sets = defaultdict(list)
         sequences, memory, state, links = {}, {}, defaultdict(list), defaultdict(list)
+        actions = (resolve_recomputation(request) if recomputation_controls(request)
+                   and 'native_recomputation.py' in result['source_hashes'] else ())
+        layer_actions = {layer: tuple(group for group in action.checkpoint_groups if layer in group)
+                         for action in actions for layer in action.layers}
         for rank, payload in enumerate(payloads):
             if payload['rank'] != rank or not payload['forward_backward_coverage_verified']:
                 raise ValueError('实际任务记录未覆盖全部训练Rank')
@@ -403,6 +408,9 @@ class FastPredictor:
             if set(sequence) != expected or len(sequence) != len(expected):
                 raise ValueError('实际Megatron调度没有完整覆盖每个Region和microbatch')
             sequences[str(rank)] = dict(pp_rank=payload['pp_rank'], events=sequence)
+            if actions:
+                verify_recomputed_layers(actions, payload['pp_rank'],
+                    (window['step'] for window in windows), config.num_microbatches, payload['events'])
             for event in payload['events']:
                 if event['step'] < request['warmup']:
                     continue
@@ -430,11 +438,16 @@ class FastPredictor:
                     links[(row['source'], row['destination'], row['direction'])].append(row['milliseconds'])
         layer_rows = {}
         for layer in range(sum(request['decoder_chunks'])):
+            backward = median(sample_sets[(layer, 'layer_backward')])
+            replay_samples = sample_sets[(layer, 'layer_recompute_forward')]
+            replay_ms = median(replay_samples) if replay_samples else None
             layer_rows[str(layer)] = dict(
                 forward_ms=median(sample_sets[(layer, 'layer_forward')]),
-                backward_ms=median(sample_sets[(layer, 'layer_backward')]) +
-                    (median(sample_sets[(layer, 'layer_recompute_forward')])
-                     if sample_sets[(layer, 'layer_recompute_forward')] else 0.0),
+                backward_ms=backward + (replay_ms or 0.0),
+                backward_event_ms=backward, recompute_forward_ms=replay_ms,
+                effective_recompute_action=layer_actions.get(layer),
+                includes_recompute=bool(replay_samples),
+                measurement_scope='inclusive_layer_cuda_events',
                 state_bytes=median(state[layer]))
         baseline_regions = ranges(request['decoder_chunks'])
         region_rows = {}
@@ -453,6 +466,7 @@ class FastPredictor:
                 layer_count=len(ids))
         document = dict(id=request['run_id'] + (':anchored' if anchor is not None else ':raw'), request=request, anchor=anchor,
             runtime_ddp_overlap=runtime_overlap,
+            recomputation_events_verified=bool(actions),
             source_hashes=result['source_hashes'], sequences=sequences, layers=layer_rows,
             regions=region_rows, memory=memory,
             links={f'{source}:{destination}:{direction}': median(values)

@@ -66,6 +66,8 @@ def annotate_measurement_semantics(profile):
             scope='observed_whole_step_difference_without_component_attribution')
     document['measurement_semantics'] = dict(version=1,
         layer=dict(scope='inclusive_layer_cuda_event', local_service_time_verified=False,
+            cost_composition='backward_ms_includes_observed_recomputation',
+            independent_recomputation_service_verified=False,
             perturbation_status='UNASSESSED',
             step_comparison_available=comparison is not None),
         region=dict(scope='inclusive_region_residual', local_service_time_verified=False,

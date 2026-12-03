@@ -6,8 +6,10 @@ import time
 from contracts import ModuleRelation, RewriteIntent, fingerprint
 from cost.runtime_calibration import configuration
 from graph.process_groups import process_groups
-from graph.native_recomputation import selective_modules
-from predictor.profile_database import backend_reuse_evidence, normalized_execution, plan_signature, same_training_plan, signature
+from graph.native_recomputation import (RECOMPUTE_FIELDS, inherit_recomputation, recomputation_controls,
+                                        resolve_recomputation, selective_modules)
+from predictor.profile_database import (backend_reuse_evidence, normalized_execution, plan_signature,
+                                        recomputation_profile_verified, same_training_plan, signature)
 from predictor.measured_modules import annotate_measurement_semantics, compute_profile_quality, enrich_module_profile
 from predictor.state_sharding import parameter_state_ownership, state_sharding_errors
 from region_partition.region_partitioner import RegionPartitioner
@@ -21,7 +23,7 @@ from scheduling.native_microbatches import valid_microbatch_group
 
 GLOBAL_FIELDS = ('tp', 'pp', 'cp', 'dp', 'ep', 'etp', 'expert_dp', 'rank_mapping')
 LAYOUT_FIELDS = ('vpp', 'micro_batch', 'group', 'decoder_chunks', 'recompute',
-    'pipeline_schedule', 'overlap_p2p')
+    'pipeline_schedule', 'overlap_p2p', *RECOMPUTE_FIELDS)
 STATE_FIELDS = tuple(name for name in SeedPlanner.family_fields() if name not in GLOBAL_FIELDS)
 REWRITE_FIELDS = GLOBAL_FIELDS + LAYOUT_FIELDS + STATE_FIELDS + (
     'fsdp_sharding_strategy', 'fsdp_unit', 'fsdp_prefetch', 'fsdp_prefetch_distance',
@@ -47,6 +49,8 @@ class PartitionState:
     stage_backward_ms: tuple | None
     stage_state_bytes: tuple | None
     boundary_certificate_id: str | None = None
+    recompute_method: str | None = None
+    recompute_counts: tuple = ()
 
     def metrics(self):
         if self.stage_forward_ms is None or self.stage_state_bytes is None:
@@ -84,6 +88,8 @@ class ConditionalPartitionSolver:
         self.annotated_profile_cache = {}
         self.compute_profile_index = {}
         for profile in self.profiles:
+            if not recomputation_profile_verified(profile):
+                continue
             normalized = normalized_execution(profile['request'])
             normalized['precision_aware_optimizer'] = bool(normalized['precision_aware_optimizer'])
             identity = self._compute_identity(normalized)
@@ -138,6 +144,12 @@ class ConditionalPartitionSolver:
         comparable = self.compute_profile_index.get(self._compute_identity(target),())
         matched = [row for row in comparable if self._environment_matches(row)
             and backend_reuse_evidence(request, row)['status'] != 'MISMATCHED']
+        if request['recompute'] == 'full':
+            def action_signature(value):
+                return fingerprint([ (action.method, action.checkpoint_groups)
+                    for action in resolve_recomputation(value)]) if recomputation_controls(value) else None
+            target_action = action_signature(request)
+            matched = [row for row in matched if action_signature(row['request']) == target_action]
         matched = [row for row in matched if set(map(int, row['layers']))
             == set(range(self.rewriter.model.num_layers))]
         if not matched:
@@ -248,13 +260,14 @@ class ConditionalPartitionSolver:
                         request.pop('batch_p2p_comm', None)
                         request.pop('overlap_p2p_comm_warmup_flush', None)
                     request.update(extra)
+                    request = inherit_recomputation(request, parent, set(fixed) | set(allowed_ranges))
                     if 'batch_p2p_comm' in extra:
                         request['record_native_schedule'] = True
                     if any(request.get(key) != value for key, value in fixed.items()
-                            if key != 'decoder_chunks'):
+                            if key != 'decoder_chunks' and key not in RECOMPUTE_FIELDS):
                         continue
                     if any(request.get(key) not in values for key, values in allowed_ranges.items()
-                            if key != 'decoder_chunks'):
+                            if key != 'decoder_chunks' and key not in RECOMPUTE_FIELDS):
                         continue
                     if request.get('memory_policy') is not None:
                         if recompute == 'selective' and not request['memory_policy'].get('recompute_modules'):
@@ -453,6 +466,65 @@ class ConditionalPartitionSolver:
             expansions=expansions, strictly_dominated=dominated, truncated=truncated,
             relation_rejected=relation_rejected)
 
+    def _joint_recomputation(self, request, relations, fixed, allowed, budget, cursor, *, deadline=None):
+        layer_count = self.rewriter.model.num_layers
+        pp, vpp = request['pp'], request['vpp']
+        slots = pp * vpp
+        fixed_counts = fixed.get('decoder_chunks') or (request['decoder_chunks']
+            if 'decoder_chunks' in allowed else None)
+        explicit = recomputation_controls(request)
+        default_methods = sorted(('block', 'uniform'),
+            key=lambda method: method != explicit.get('recompute_method', 'block'))
+        methods = [fixed['recompute_method']] if 'recompute_method' in fixed else allowed.get(
+            'recompute_method', default_methods)
+        initial = [[method, [], []] for method in reversed(methods)]
+        pending = initial if cursor is None else list(cursor)
+        results = []
+        expansions = 0
+        rejected = 0
+        while pending and expansions < budget:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            method, sizes, choices = pending.pop()
+            expansions += 1
+            if len(sizes) == slots:
+                candidate = dict(request, decoder_chunks=sizes, recompute_method=method,
+                    recompute_num_layers_per_chunk=choices)
+                if 'recompute_num_layers' in fixed:
+                    candidate['recompute_num_layers'] = fixed['recompute_num_layers']
+                else:
+                    candidate.pop('recompute_num_layers', None)
+                resolve_recomputation(candidate)
+                resource = (sizes, method, choices)
+                results.append(PartitionState(layer_count, tuple(sizes),
+                    self._boundary(request, slots, layer_count), resource, None, None, None,
+                    recompute_method=method, recompute_counts=tuple(choices)))
+                continue
+            slot = len(sizes)
+            layers_left = layer_count - sum(sizes)
+            slots_left = slots - slot
+            lengths = ([fixed_counts[slot]] if fixed_counts is not None else
+                [layers_left] if slots_left == 1 else list(range(1, layers_left - slots_left + 2)))
+            lengths.sort(key=lambda size: (abs(size - layers_left / slots_left), size))
+            next_states = []
+            for size in lengths:
+                counts = [*sizes, size]
+                if not prefix_support(counts, layer_count, pp, vpp, relations):
+                    rejected += 1
+                    continue
+                values = [fixed['recompute_num_layers']] if 'recompute_num_layers' in fixed else allowed.get(
+                    'recompute_num_layers', range(0 if method == 'block' else 1, size + 1))
+                vectors = ([fixed['recompute_num_layers_per_chunk']] if 'recompute_num_layers_per_chunk' in fixed
+                    else allowed.get('recompute_num_layers_per_chunk'))
+                if vectors is not None:
+                    values = [value for value in values if any(len(vector) == slots
+                        and list(vector[:slot]) == choices and vector[slot] == value for vector in vectors)]
+                next_states.extend([method, counts, [*choices, value]] for value in values
+                    if type(value) is int and (0 <= value <= size if method == 'block' else value > 0))
+            pending.extend(reversed(next_states))
+        return results, dict(expansions=expansions, strictly_dominated=0, truncated=bool(pending),
+            relation_rejected=rejected), pending
+
     @staticmethod
     def _memory_witness(report, world):
         memory = report.get('memory', report)
@@ -475,7 +547,7 @@ class ConditionalPartitionSolver:
               limit=8, max_states_per_boundary=16, max_expansions=20000,
               max_layouts=64, compile_graphs=False, allowed_ranges=None, preserve=(), module_relations=(),
               continuation_requests=(), continuation_evaluator=None, max_continuation_evaluations=0,
-              timed_path_reference=None):
+              timed_path_reference=None, search_progress=None):
         for value in (limit, max_states_per_boundary, max_expansions, max_layouts):
             if type(value) is not int or value < 1:
                 raise ValueError('条件化分区的候选和计算预算必须为正整数')
@@ -596,7 +668,12 @@ class ConditionalPartitionSolver:
         for row in all_layouts:
             identity = fingerprint({name: row.get(name) for name in LAYOUT_ID_FIELDS})
             structures.setdefault(identity, []).append(row)
-        selected_structures = list(structures)[:max_layouts]
+        progress = dict(search_progress or {})
+        pending_by_layout = dict(progress.get('pending_partitions', {}))
+        structures_order = list(structures)
+        offset = progress.get('layout_offset', 0) % len(structures_order)
+        structures_order = structures_order[offset:] + structures_order[:offset]
+        selected_structures = structures_order[:max_layouts]
         layouts = [row for group in zip_longest(*(structures[key] for key in selected_structures))
             for row in group if row is not None]
         result['structural_layout_count'] = len(structures)
@@ -606,15 +683,19 @@ class ConditionalPartitionSolver:
         buckets = []
         missing = {}
         timed_path_used = False
-        for index, request in enumerate(layouts):
+        has_pending_predictions = (continuation_evaluator is not None and max_continuation_evaluations > 0
+            and len(progress.get('pending_predictions', [])) >= max_continuation_evaluations)
+        for index, request in enumerate(() if has_pending_predictions else layouts):
             slots = request['pp'] * request['vpp']
+            joint_recomputation = (request['recompute'] == 'full'
+                                   and self.rewriter.supports_chunk_recomputation(request))
             relations = validate_relations(module_relations, self.rewriter.model.num_layers, slots)
             available = max_expansions - result['counters']['expansions']
             if available < slots:
                 result['termination'].append('EXPANSION_BUDGET')
                 break
             budget = max(slots, available // (len(layouts) - index))
-            profile = layout_profiles[plan_signature(request)]
+            profile = None if joint_recomputation else layout_profiles[plan_signature(request)]
             if profile is None:
                 shape = {key: normalized_execution(request).get(key) for key in COMPUTE_FIELDS}
                 identity = dict(kind='representative_layer_compute', identity=shape)
@@ -628,7 +709,14 @@ class ConditionalPartitionSolver:
             pattern_buckets = []
             path_candidates = {}
             statistics = dict(expansions=0, strictly_dominated=0, relation_rejected=0, truncated=False)
-            for pattern_index, pattern in enumerate(patterns):
+            if joint_recomputation:
+                layout_key = plan_signature(request)
+                joint_budget = min(budget, max(slots + 1, max_continuation_evaluations + slots + 1))
+                states, statistics, pending = self._joint_recomputation(
+                    request, relations, fixed, allowed_ranges, joint_budget, pending_by_layout.get(layout_key))
+                pending_by_layout[layout_key] = pending
+                pattern_buckets.append(states)
+            for pattern_index, pattern in enumerate(() if joint_recomputation else patterns):
                 remaining_budget = budget - statistics['expansions']
                 if remaining_budget < slots:
                     statistics['truncated'] = True
@@ -669,7 +757,8 @@ class ConditionalPartitionSolver:
                 statistics['truncated'] |= current['truncated']
             states = [state for group in zip_longest(*pattern_buckets)
                       for state in group if state is not None]
-            states = list({state.counts: state for state in states}.values())
+            states = list({(state.counts, state.recompute_method, state.recompute_counts): state
+                           for state in states}.values())
             present = {state.counts for state in states}
             for counts in sorted(path_candidates.keys() - present):
                 states.append(PartitionState(sum(counts), counts,
@@ -684,6 +773,16 @@ class ConditionalPartitionSolver:
             bucket = []
             for state in states:
                 candidate_request = dict(request, decoder_chunks=list(state.counts))
+                if state.recompute_method is not None:
+                    candidate_request = inherit_recomputation(candidate_request, parent_request,
+                        set(fixed) | set(allowed_ranges))
+                    candidate_request.update(recompute_method=state.recompute_method,
+                        recompute_num_layers_per_chunk=list(state.recompute_counts))
+                    if 'recompute_num_layers' in allowed_ranges and 'recompute_num_layers' not in fixed:
+                        candidate_request.pop('recompute_num_layers', None)
+                if (request['recompute'] != 'full' or not joint_recomputation) and any(
+                        name in fixed or name in allowed_ranges for name in RECOMPUTE_FIELDS):
+                    continue
                 candidate_request['run_id'] = 'conditional-' + plan_signature(candidate_request)[:16]
                 regions = RegionPartitioner(self.rewriter.model, configuration(candidate_request)).from_counts(state.counts)
                 valid, errors = validate_candidate(configuration(candidate_request), self.rewriter.model,
@@ -695,7 +794,8 @@ class ConditionalPartitionSolver:
                     parent_plan_id=parent_request['run_id'], evidence_refs=[evidence_id],
                     module_relations=list(relations),
                     hypothesis='固定全局并行结构，联合补全执行布局、连续模块分区与后端状态分片')
-                evidence = dict(algorithm='conditional_multi_candidate_dynamic_programming',
+                evidence = dict(algorithm=('joint_partition_recomputation_state_search' if state.recompute_method
+                    else 'conditional_multi_candidate_dynamic_programming'),
                     module_relations=[row.model_dump(mode='json') for row in relations],
                     module_owner_patterns=[list(pattern) for pattern in patterns],
                     module_owner_patterns_complete=patterns_complete,
@@ -736,7 +836,48 @@ class ConditionalPartitionSolver:
                 bucket.append(dict(request=candidate_request, intent=intent.model_dump(mode='json'),
                     partition_evidence=evidence))
             buckets.append(bucket)
-        all_candidates = [row for rows in zip_longest(*buckets) for row in rows if row is not None]
+        all_candidates = list(progress.get('pending_predictions', []))
+        all_candidates.extend(row for rows in zip_longest(*buckets) for row in rows if row is not None)
+        unique = {plan_signature(row['request']): row for row in all_candidates}
+        all_candidates = list(unique.values())
+        seen = set(progress.get('generated_plan_signatures', []))
+        if continuation_evaluator is not None:
+            pending_profiles = dict(progress.get('pending_profiles', {}))
+            to_evaluate = [row for identity, row in unique.items() if identity not in seen]
+            selected = to_evaluate[:max_continuation_evaluations]
+            pending_predictions = to_evaluate[len(selected):]
+            for row in selected:
+                prediction = continuation_evaluator(row['request'])
+                if prediction is None:
+                    pending_predictions.append(row)
+                else:
+                    seen.add(plan_signature(row['request']))
+                if prediction is not None:
+                    needed = prediction.get('evidence', {}).get('profiling_requests', [])
+                    identity = plan_signature(row['request'])
+                    pending_profiles[identity] = [item.get('cost_key', fingerprint(item)) for item in needed]
+                    for key, item in zip(pending_profiles[identity], needed):
+                        missing.setdefault(key, item)
+                evidence = row['partition_evidence']
+                evidence['full_prediction_status'] = None if prediction is None else prediction.get('prediction_status')
+                evidence['full_step_ms'] = (None if prediction is None else
+                    prediction.get('performance', {}).get('step_time_ms'))
+                evidence['complete_prediction_evidence_id'] = None if prediction is None else prediction.get(
+                    'planning_evidence_id')
+            selected = [row for row in selected if row['partition_evidence']['full_prediction_status'] is not None]
+            selected.extend(progress.get('evaluated_portfolio', []))
+            selected.sort(key=lambda row: (row['partition_evidence']['full_step_ms'] is None,
+                row['partition_evidence']['full_step_ms'] or float('inf')))
+            all_candidates = selected if max_continuation_evaluations else all_candidates
+            if pending_predictions:
+                result['termination'].append('PREDICTION_BUDGET')
+            result['search_progress'] = dict(
+                layout_offset=(offset + (0 if has_pending_predictions else len(selected_structures))) % len(structures),
+                pending_partitions=pending_by_layout, pending_predictions=pending_predictions,
+                pending_profiles=pending_profiles,
+                completed_joint_layouts=sorted(key for key, frontier in pending_by_layout.items() if not frontier),
+                evaluated_portfolio=selected[limit:],
+                generated_plan_signatures=sorted(seen))
         if len(all_candidates) > limit:
             result['termination'].append('OUTPUT_BUDGET')
         for row in all_candidates:

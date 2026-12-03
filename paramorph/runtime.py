@@ -17,6 +17,7 @@ from megatron.core.pipeline_parallel import schedules, p2p_communication
 from megatron.core.optimizer import optimizer as optimizer_module
 from megatron.core.optimizer import clip_grads as clip_grads_module
 from megatron.core.utils import to_local_if_dtensor
+from native_recomputation import recomputation_controls, resolve_recomputation, verify_recomputed_layers
 
 
 class RuntimeEvidence:
@@ -1175,6 +1176,10 @@ class RuntimeEvidence:
                     event['cuda_end_ms'] = self.cuda_origins[event['step']].elapsed_time(end)
             vp_count = self.request['vpp']
             microbatches = self.request['global_batch'] // (self.request['dp'] * self.request['micro_batch'])
+            if self.request.get('paramorph_calibration') and recomputation_controls(self.request):
+                verify_recomputed_layers(resolve_recomputation(self.request), self.pp_rank,
+                    (window['step'] for window in self.windows if window['step'] >= self.request['warmup']),
+                    microbatches, self.events)
             for window in self.windows:
                 for vp in range(vp_count):
                     for kind in ('forward_compute', 'backward_compute'):

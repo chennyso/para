@@ -7,6 +7,7 @@ import statistics
 
 from core_data_models import ParallelConfig, MemoryPolicy, Task, TaskType, ExecutionPlan
 from cost.cost_model import MissingCalibration
+from graph.native_recomputation import recomputation_policy
 from scheduling.native_schedule_lowerer import verify_native_execution_events
 
 
@@ -23,15 +24,11 @@ def configuration(request):
     if 'overlap_p2p' in request and type(request['overlap_p2p']) is not bool:
         raise ValueError('P2P重叠设置必须为布尔值')
     memory = request.get('memory_policy')
-    if request['recompute'] == 'selective' and (memory is None
-            or memory.get('recompute_granularity') != 'selective'
-            or not memory.get('recompute_modules')):
-        raise ValueError('原生选择性重计算必须显式提供selective粒度及具体模块')
-    policy = MemoryPolicy(**memory) if memory is not None else MemoryPolicy(
-        optimizer_offload_fraction=1.0 if request['offload'] else 0.0,
-        recompute_granularity=('full' if request['recompute'] == 'full' else
-                              'selective' if request['recompute'] == 'selective-mlp' else None),
-        recompute_modules=('mlp',) if request['recompute'] == 'selective-mlp' else ())
+    granularity, modules, controls = recomputation_policy(request)
+    options = dict(memory) if memory is not None else dict(
+        optimizer_offload_fraction=1.0 if request['offload'] else 0.0)
+    options.update(controls, recompute_granularity=granularity, recompute_modules=modules)
+    policy = MemoryPolicy(**options)
     return ParallelConfig(tp=request['tp'], pp=request['pp'], dp=request['dp'],
         cp=request['cp'], ep=request['ep'], vpp=request['vpp'],
         etp=request.get('etp', request['tp']),
@@ -41,7 +38,7 @@ def configuration(request):
         use_sequence_parallel=request.get('sequence_parallel', request['tp'] > 1),
         optimizer_offload=request['offload'],
         memory_policy=policy,
-        use_activation_recomputation=request['recompute'] == 'full',
+        use_activation_recomputation=granularity == 'full',
         execution_implementation={name: request.get(name) for name in
             ('model', 'recompute', 'mlp_recompute_every', 'fused_cross_entropy',
              'attention_backend', 'gradient_path', 'precision', 'cross_entropy_impl',
@@ -67,7 +64,7 @@ def configuration(request):
              'clip_grad', 'num_distributed_optimizer_instances',
              'position_embedding_group_policy')
              if name not in ('megatron_fsdp_main_params_dtype', 'megatron_fsdp_main_grads_dtype')
-             or request.get(name) is not None})
+             or request.get(name) is not None} | controls)
 
 
 class RuntimeCalibration:

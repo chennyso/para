@@ -63,7 +63,7 @@ class EffectiveTrainingPlan(Contract):
 
 
 class TrainingPlan(Contract):
-    identity_revision: Literal['v2', 'v3', 'v4', 'v5'] = 'v2'
+    identity_revision: Literal['v2', 'v3', 'v4', 'v5', 'v6'] = 'v2'
     plan_id: str
     parent_plan_id: str | None
     model_fingerprint: str
@@ -109,6 +109,12 @@ class TrainingPlan(Contract):
             raise ValueError('计划Region分区与后端配置不一致')
         if any(type(value) is not int or value < 1 for value in self.region_partition):
             raise ValueError('Region层数必须为正整数')
+        from graph.native_recomputation import RECOMPUTE_FIELDS, resolve_recomputation
+        actions = resolve_recomputation(request, self.region_partition)
+        if {'recompute_granularity', 'recompute_modules', *RECOMPUTE_FIELDS}.intersection(self.memory_policy):
+            policy_request = dict(request, memory_policy=self.memory_policy)
+            if resolve_recomputation(policy_request, self.region_partition) != actions:
+                raise ValueError('训练计划 MemoryPolicy 与后端 Chunk 重计算配置不一致')
         if sorted(self.rank_mapping) != list(range(config.world_size)):
             raise ValueError('物理Rank Mapping必须完整覆盖每个设备一次')
         if self.rank_mapping != request.get('rank_mapping', list(range(config.world_size))):
@@ -149,12 +155,16 @@ class TrainingPlan(Contract):
     @property
     def plan_hash(self):
         from ddp_overlap import DDP_OVERLAP_FIELDS
-        if self.identity_revision == 'v5':
+        if self.identity_revision == 'v6':
             return self.effective_plan_hash
-        if self.identity_revision == 'v4':
+        if self.identity_revision in ('v4', 'v5'):
             plan = self.effective_plan
-            return plan.model_copy(update=dict(effective_config={key: value
-                for key, value in plan.effective_config.items() if key not in DDP_OVERLAP_FIELDS})).effective_plan_hash
+            legacy = {key: value for key, value in plan.effective_config.items()
+                      if self.identity_revision == 'v5' or key not in DDP_OVERLAP_FIELDS}
+            legacy.pop('recomputation', None)
+            request = self.backend_config
+            legacy['recompute_num_layers'] = request.get('recompute_num_layers') if request['recompute'] == 'full' else None
+            return plan.model_copy(update=dict(effective_config=legacy)).effective_plan_hash
         from predictor.profile_database import normalized_execution
         payload = self.model_dump(exclude={'plan_id', 'parent_plan_id', 'transformations', 'identity_revision'})
         payload['backend_config'] = normalized_execution(self.backend_config)

@@ -23,11 +23,12 @@ import statistics
 from dataclasses import dataclass, field
 
 from core_data_models import TaskType
+from graph.native_recomputation import RECOMPUTE_FIELDS
 
 
 # 改变这些字段会改变"原子计算形状"，逐层成本不可直接复用。
 COMPUTE_SHAPE_FIELDS = ('tp', 'cp', 'ep', 'etp', 'micro_batch', 'sequence', 'sequence_length',
-                        'recompute', 'use_activation_recomputation', 'precision')
+                        'recompute', 'use_activation_recomputation', 'precision', *RECOMPUTE_FIELDS)
 
 # 改变这些字段只影响"执行组织"，逐层原子成本可复用，但需要重建 schedule。
 EXECUTION_ORGANIZATION_FIELDS = ('pp', 'vpp', 'decoder_chunks', 'group', 'microbatch_group',
